@@ -23,7 +23,7 @@
   `clean --conversations` deletes those of the removed runs. `clean` also
   removes the worktrees of removed runs.
 - MIT license file.
-- `--lit` works inside agy's sandbox: uv gets a cache inside the project and
+- `--lit` works inside agy's sandbox: uv gets a cache in the run folder and
   the run may read the package index, arXiv and OpenAlex (`lit_allow_hosts`).
   Hosts the sandbox proxy refused are listed as `network_refused`.
 - Hardening against a writer that edits `.neon/`: paths and worktrees read

@@ -28,8 +28,9 @@ agy runs the writer's commands in a sandbox: they cannot write outside the
 project, and a proxy refuses every HTTP request that no rule allows. A `--lit`
 run therefore gets two things from `neon.py`:
 
-- `UV_CACHE_DIR` inside the project (`lit_uv_cache_dir`, default
-  `.neon/uv-cache`), because uv's own cache is in the user's profile;
+- a uv cache of its own in the run folder (`UV_CACHE_DIR`), removed when the
+  run ends, because uv's own cache is in the user's profile
+  (`lit_own_uv_cache: false` switches this off);
 - `read_url(<host>)` rules for the hosts in `lit_allow_hosts` (default: the
   Python package index, arXiv and OpenAlex).
 

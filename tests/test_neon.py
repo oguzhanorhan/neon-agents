@@ -1332,6 +1332,9 @@ class LitRunTests(RepoCase):
 
         def writer(cmd, cwd, timeout):
             seen["cache"] = os.environ.get("UV_CACHE_DIR")
+            if seen["cache"]:   # what uv would leave behind
+                seen["existed"] = Path(seen["cache"]).is_dir()
+                (Path(seen["cache"]) / "wheel.bin").write_bytes(b"x")
             return 0, agy_reply(), "", False
 
         with mock.patch.dict(os.environ), mock.patch.object(neon, "find_uv", return_value="uv"):
@@ -1339,12 +1342,18 @@ class LitRunTests(RepoCase):
             code, printed, _ = self.cli("run", "--task", str(self.brief()), *extra, writer=writer)
         return code, printed, seen
 
-    def test_literature_run_gives_uv_a_cache_inside_the_project(self):
-        code, _, seen = self.lit_run("--lit")
+    def test_literature_run_gives_uv_a_cache_inside_its_run_folder(self):
+        code, printed, seen = self.lit_run("--lit")
 
         self.assertEqual(code, neon.EXIT_OK)
-        self.assertEqual(Path(seen["cache"]), self.repo / ".neon" / "uv-cache")
-        self.assertTrue((self.repo / ".neon" / "uv-cache").is_dir())
+        self.assertEqual(Path(seen["cache"]), self.run_dir_of(printed) / "uv-cache")
+        self.assertTrue(seen["existed"])
+
+    def test_uv_cache_of_a_run_is_gone_when_the_run_ends(self):
+        # One run must not leave code behind that the next run would execute.
+        _, printed, seen = self.lit_run("--lit")
+
+        self.assertFalse(Path(seen["cache"]).exists())
 
     def settings_of(self, *extra, log_line=None):
         seen = {}
@@ -1392,8 +1401,8 @@ class LitRunTests(RepoCase):
 
         self.assertIsNone(seen["cache"])
 
-    def test_uv_cache_is_left_alone_when_the_setting_is_empty(self):
-        self.write(".neon/config.json", json.dumps({"lit_uv_cache_dir": ""}))
+    def test_uv_cache_is_left_alone_when_the_setting_is_off(self):
+        self.write(".neon/config.json", json.dumps({"lit_own_uv_cache": False}))
 
         _, _, seen = self.lit_run("--lit")
 

@@ -114,10 +114,10 @@ DEFAULT_CONFIG = {
     # skill's own folder is always watched.
     "watch_paths": [],
     "watch_max_files": 5000,
-    # Where uv keeps its cache during a --lit run, relative to the project.
-    # agy runs the writer's commands where they cannot write outside the
-    # project, and uv's own cache is in the user's profile. "" leaves uv alone.
-    "lit_uv_cache_dir": ".neon/uv-cache",
+    # A --lit run gives uv a cache of its own in the run folder, removed when
+    # the run ends. agy runs the writer's commands where they cannot write
+    # outside the project, and uv's own cache is in the user's profile.
+    "lit_own_uv_cache": True,
     # Hosts a --lit run may read. agy's sandbox proxy refuses every HTTP request
     # that no rule allows, the package index of the skills' scripts included.
     "lit_allow_hosts": ["pypi.org", "files.pythonhosted.org", "arxiv.org",
@@ -1547,6 +1547,7 @@ def cmd_run(a) -> int:
     # In a read-only round nothing may change, whatever the brief's Scope allows.
     guard_scope = NO_WRITES if plan else scope
     work = root   # the folder the writer edits: the project, or its own worktree
+    uv_cache = None
     snap = None
     snapshot_taken = False
     started = _dt.datetime.now()
@@ -1586,10 +1587,10 @@ def cmd_run(a) -> int:
         timeout = a.timeout or cfg["timeout_seconds"]
         log_file = run_dir / "agy.log"
         fmt = cfg["agy_output_format"]
-        if a.lit and cfg.get("lit_uv_cache_dir"):
-            cache = root / str(cfg["lit_uv_cache_dir"])
-            cache.mkdir(parents=True, exist_ok=True)
-            os.environ["UV_CACHE_DIR"] = str(cache)   # agy and its commands inherit it
+        if a.lit and cfg.get("lit_own_uv_cache"):
+            uv_cache = run_dir / "uv-cache"
+            uv_cache.mkdir(parents=True, exist_ok=True)
+            os.environ["UV_CACHE_DIR"] = str(uv_cache)   # agy and its commands inherit it
             os.environ.setdefault("UV_LINK_MODE", "copy")   # hardlinks fail in the sandbox
         # Always auto mode. agy's plan mode asks for a review before every shell
         # command, read-only ones included, and a headless run cannot answer: the
@@ -1705,6 +1706,9 @@ def cmd_run(a) -> int:
             with contextlib.suppress(Exception):
                 result.update(collect_changes(work, run_dir, run_id, guard_scope, cfg, snap))
         result["seconds"] = round((_dt.datetime.now() - started).total_seconds(), 1)
+        if uv_cache is not None:
+            # Packages in it are code the next run would execute: never keep it.
+            shutil.rmtree(uv_cache, ignore_errors=True)
         with contextlib.suppress(OSError):
             write_text(run_dir / "result.json", json.dumps(result, indent=2, ensure_ascii=False))
         with contextlib.suppress(OSError, ValueError):
