@@ -24,8 +24,11 @@
   removes the worktrees of removed runs.
 - MIT license file.
 - Hardening against a writer that edits `.neon/`: paths and worktrees read
-  from run records may not leave the repository, `verify` runs the Acceptance
-  commands recorded at dispatch and refuses changed ones (`BRIEF_CHANGED`),
+  from run records may not leave the repository (also not through a symlink
+  or junction) or enter `.git`, `apply` copies only files the worktree really
+  changed, `verify` runs the Acceptance commands recorded at dispatch and
+  refuses changed or unrecorded ones (`BRIEF_CHANGED`, `NO_DISPATCH_RECORD`),
+  briefs that appear during a run are listed (`briefs_added`),
   existing briefs and `.neon/session.json` are protected files, project and
   session config can extend the protected lists but not shorten them, and the
   baseline of a run is held in memory.

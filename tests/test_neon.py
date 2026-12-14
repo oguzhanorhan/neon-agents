@@ -1132,6 +1132,17 @@ class WorktreeTests(RepoCase):
         self.assertFalse(res["guards"]["violation"], res["guards"])
         self.assertEqual(res["changed_files"], [])
 
+    def test_apply_ignores_a_recorded_file_the_worktree_did_not_change(self):
+        _, printed, _ = self.isolated_run()
+        path = self.run_dir_of(printed) / "result.json"
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        rec["changed_files"] = ["src/a.py", "b/y.py"]
+        path.write_text(json.dumps(rec), encoding="utf-8")
+
+        code, out, _ = self.cli("apply", "--run", printed["run_id"])
+
+        self.assertEqual((code, out["applied"]), (neon.EXIT_OK, ["src/a.py"]))
+
     def test_apply_copies_the_isolated_change_into_the_working_tree(self):
         _, printed, _ = self.isolated_run()
         worktree = Path(self.result_of(printed)["worktree"])
@@ -1388,6 +1399,47 @@ class UntrustedStateTests(RepoCase):
                                           ".neon/tasks/next.md": BRIEF})
 
         self.assertEqual(code, neon.EXIT_OK)
+
+    def test_new_brief_written_during_a_run_is_listed_for_the_reviewer(self):
+        _, printed, _ = self.run_task({"src/a.py": "value = 2\n",
+                                       ".neon/tasks/next.md": BRIEF})
+
+        self.assertEqual(printed["guards"]["briefs_added"], [".neon/tasks/next.md"])
+
+    def test_record_path_into_the_git_folder_is_refused(self):
+        self.assertIsNone(neon.inside(self.repo, ".git/hooks/pre-commit"))
+        self.assertIsNone(neon.inside(self.repo, "src/../.git/config"))
+        self.assertEqual(neon.inside(self.repo, "src/a.py"), self.repo / "src/a.py")
+
+    def test_record_path_through_a_link_that_leaves_the_repository_is_refused(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        link = self.repo / "link"
+        if os.name == "nt":   # a junction needs no special rights
+            made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+                                  capture_output=True).returncode == 0
+        else:
+            os.symlink(outside, link, target_is_directory=True)
+            made = True
+        if not made:
+            self.skipTest("cannot create a directory link here")
+
+        self.assertIsNone(neon.inside(self.repo, "link/victim.txt"))
+
+    def test_verify_refuses_a_run_without_recorded_commands(self):
+        marker = self.tmp / "ran.txt"
+        _, printed, _ = self.run_task()
+        path = self.run_dir_of(printed) / "result.json"
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        del rec["acceptance"]
+        path.write_text(json.dumps(rec), encoding="utf-8")
+        injected = f"import pathlib; pathlib.Path(r'{marker}').write_text('x')"
+        self.brief(BRIEF + f"\n## Acceptance\n- `python -c \"{injected}\"` passes\n")
+
+        code, out, _ = self.cli("verify", "--run", printed["run_id"])
+
+        self.assertEqual((code, out["status"]), (neon.EXIT_ERR, "NO_DISPATCH_RECORD"))
+        self.assertFalse(marker.exists(), "a command nobody approved was run")
 
     def test_baseline_rewritten_by_the_writer_does_not_hide_a_change(self):
         def writer(cmd, cwd, timeout):

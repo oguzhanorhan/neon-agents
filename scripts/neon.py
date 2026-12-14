@@ -869,7 +869,18 @@ def inside(root: Path, rel) -> Path | None:
     path = Path(text)
     if not text or path.is_absolute() or path.drive or ".." in path.parts:
         return None
-    return root / path
+    target = root / path
+    try:
+        # Resolving follows symlinks and junctions: a link inside the repository
+        # that points elsewhere must not carry a write out of it.
+        home, resolved = root.resolve(), target.resolve()
+    except OSError:
+        return None
+    if home not in resolved.parents:
+        return None
+    if resolved.relative_to(home).parts[0].lower() == ".git":
+        return None   # hooks and config there run with the user's rights
+    return target
 
 
 def trusted_worktree(root: Path, path) -> Path | None:
@@ -1008,9 +1019,11 @@ def collect_changes(root: Path, run_dir: Path, run_id: str, scope: list[str],
     prot_then, prot_now = snap.get("protected"), protected_files(root, cfg)
     # A brief that appears during a run is the orchestrator preparing the next
     # task; an existing brief that changes is not.
+    briefs_added = [] if prot_then is None else sorted(
+        p for p in prot_now if p not in prot_then and p.startswith(".neon/tasks/"))
     protected_changed = [] if prot_then is None else sorted(
         p for p in set(prot_then) | set(prot_now) if prot_then.get(p) != prot_now.get(p)
-        and not (p not in prot_then and p.startswith(".neon/tasks/")))
+        and p not in briefs_added)
     out_then, out_now = snap.get("outside"), outside_listing(root, cfg)
     outside_changed = [] if out_then is None else sorted(
         p for p in set(out_then) | set(out_now) if out_then.get(p) != out_now.get(p))
@@ -1029,6 +1042,9 @@ def collect_changes(root: Path, run_dir: Path, run_id: str, scope: list[str],
         "deleted_files": own_deleted,
         "out_of_scope": out_of_scope,
         "protected_changed": protected_changed,
+        # Not a violation, but the reviewer must know: a brief nobody on their
+        # side wrote should never be dispatched.
+        "briefs_added": briefs_added,
         # Watched files outside the repository: the skill's own folder and watch_paths.
         "outside_changed": outside_changed,
         "scope_checked": bool(scope),
@@ -1867,6 +1883,14 @@ def cmd_verify(a) -> int:
     else:
         raise PrereqError("give --task, --run, or both")
     commands = acceptance_commands(read_text(brief_path))
+    if run_dir is not None and recorded is None and not a.use_current_brief:
+        # No list from dispatch time to compare with (an older run, or a record
+        # that lost it): the brief alone is not enough to run commands.
+        emit({"status": "NO_DISPATCH_RECORD", "task": str(brief_path),
+              "in_the_brief_now": commands,
+              "next": "this run has no Acceptance commands on record from dispatch time; "
+                      "read the commands above, then pass --use-current-brief to run them"})
+        return EXIT_ERR
     if recorded is not None and commands != recorded and not a.use_current_brief:
         # The brief sits where a writer can edit it, and these commands run with
         # your rights: never run a command line that appeared after dispatch.
@@ -1986,8 +2010,13 @@ def cmd_apply(a) -> int:
                           "its change was already applied or discarded")
     rounds = worktree_runs(root, rec["worktree"])
     base = json.loads(read_text(rounds[0][0] / "snapshot.json"))
+    # The records say what was reviewed; the worktree says what really changed.
+    # Only a file in both is copied, so an edited record cannot add one.
+    actual = set(git(work, "-c", "core.quotepath=off", "diff", "--name-only", "HEAD").splitlines())
+    actual |= set(git(work, "-c", "core.quotepath=off", "ls-files", "--others",
+                      "--exclude-standard").splitlines())
     paths = sorted({p for _, r in rounds for p in r.get("changed_files") or []
-                    if inside(root, p) is not None})
+                    if p in actual and inside(root, p) is not None})
     # The writer started from a commit. A file that differs from that commit here
     # (edited or committed since, or uncommitted work from before) would be overwritten.
     conflicts = [p for p in paths if differs_from_commit(root, base["head"], p, p in base["files"])]
