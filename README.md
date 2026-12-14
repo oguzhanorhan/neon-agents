@@ -279,3 +279,7 @@ references/science.md       literature workflow and source checking
 templates/GEMINI.md         starting point for a project's writer rules
 CHANGELOG.md
 ```
+
+## License
+
+MIT, see `LICENSE`.

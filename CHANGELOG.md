@@ -22,6 +22,7 @@
 - `conversations` lists the project's agy conversations;
   `clean --conversations` deletes those of the removed runs. `clean` also
   removes the worktrees of removed runs.
+- MIT license file.
 
 ## 0.2.0
 
