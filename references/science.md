@@ -30,8 +30,10 @@ budget and some PDF downloads fail. The skills write license and terms notes to
 A literature run is far heavier than a code task: a two-question research
 brief took about 15 minutes and roughly 9 % of Neon's 5-hour quota at xhigh,
 against 2 to 3 % for a small code task. Keep research briefs to two or three
-precise questions, run `$N quota` first, and do not run two `--lit` tasks in
-parallel.
+precise questions, run `$N quota --lit` first, and do not run two `--lit` tasks
+in parallel. `--lit` raises the 5-hour threshold a run needs
+(`neon_5h_min_remaining_lit`, default 15 %), and every result records what the
+run spent as `quota_used`, so you can replace these figures with your own.
 
 ## Pattern A: research, then code (new physics)
 
@@ -45,9 +47,13 @@ the code does not have yet.
 2. **Vet the answer before any code exists.** For each source the code will
    rely on:
    - confirm it exists and matches: the title and authors from the DOI or arXiv
-     id agree with the report (a Consensus search or the arXiv abstract page);
+     id agree with the report (the arXiv abstract page, the DOI landing page, or a scholarly
+     search tool you have);
    - open the downloaded PDF in `.neon/lit/papers/` with the Read tool (use
      `pages`) and check the cited equation or table against what Neon wrote;
+   - compare the result's `lit_changes` with the report's list of downloaded
+     papers: git ignores `.neon/lit/`, so that list is the only record of what
+     the run wrote there;
    - reject what you cannot verify. A wrong citation in a physics code base is
      worse than none.
 3. **Code brief**: paste the vetted equations, symbols, units and citations
@@ -71,11 +77,15 @@ section must still cite the source. Vet it the same way during review.
 
 ## When Sonnet is the writer (Neon out of quota)
 
-Sonnet runs as a Claude Code subagent and cannot use the agy science skills.
-`neon.py fallback-prompt --lit` tells it to use the Consensus search tool and
-web search instead. If the task depends on downloading and reading full texts,
-prefer waiting for Neon's 5-hour reset (`neon.py quota` shows `reset_time`)
-over a lower-quality fallback, and say so to the user.
+agy's own Sonnet (`run --writer sonnet --lit`) runs inside agy, so it has the
+same science skills as Neon and is the better fallback for literature work.
+
+The Claude Code Sonnet subagent cannot use the agy science skills.
+`neon.py fallback-start --lit` tells it to use whatever literature and web
+search tools the session has. If the task depends on downloading and reading
+full texts and agy's Sonnet is out of quota too, prefer waiting for Neon's
+5-hour reset (`neon.py quota` shows `reset_time`) over a lower-quality
+fallback, and say so to the user.
 
 ## Terms
 

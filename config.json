@@ -1,9 +1,13 @@
 {
   "neon_effort": "xhigh",
   "sonnet_effort": "xhigh",
+  "agy_sonnet_effort": "high",
   "neon_model_prefix": "gemini-4-neon-",
+  "agy_sonnet_model_prefix": "claude-sonnet-5-5-",
   "neon_5h_min_remaining": 0.05,
+  "neon_5h_min_remaining_lit": 0.15,
   "neon_weekly_min_remaining": 0.02,
   "timeout_seconds": 3600,
-  "max_concurrent_neon": 2
+  "max_concurrent_neon": 2,
+  "fallback_active_max_seconds": 14400
 }

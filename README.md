@@ -2,11 +2,14 @@
 
 A Claude Code skill in which **Claude plans and reviews, and Gemini 4 Neon writes
 the code**. Neon runs through the Antigravity CLI (`agy`). When Neon's quota runs
-out, the same task moves automatically to a **Sonnet 5.5** subagent.
+out, the same task moves to **Sonnet 5.5**: first agy's own Sonnet, then a
+Claude Code subagent.
 
 It was built for scientific code (computational physics), where a second model
 that writes and a first model that checks is worth the extra step. Neon can also
-search arXiv and OpenAlex and read papers through agy's science plugins.
+search arXiv and OpenAlex and read papers through agy's science plugins. The
+workflow itself is not tied to physics: the brief's Physics section can hold any
+domain's specification.
 
 ## How it works
 
@@ -14,16 +17,16 @@ search arXiv and OpenAlex and read papers through agy's science plugins.
  you ──► Claude (orchestrator) ──brief──► Neon (writer, via agy)
               ▲                               │
               └──── diff + report + guards ◄──┘
-                  if Neon's quota is out ──► Sonnet 5.5 subagent (same brief)
+        if Neon's quota is out ──► agy Sonnet ──► Sonnet 5.5 subagent (same brief)
 ```
 
 1. Claude writes a **brief** for each task: goal, physics, allowed files,
    acceptance tests and report format.
-2. `scripts/neon.py` sends the brief to Neon, then records the changed files
-   and the report.
-3. Claude reads the diff, re-runs the tests itself and checks every cited
-   source. If something is wrong, Claude sends a fix round into the same Neon
-   conversation.
+2. `scripts/neon.py` sends the brief to the writer, then records the changed
+   files, the report and the result of every guard.
+3. Claude reads the diff, re-runs the acceptance commands itself and checks
+   every cited source. If something is wrong, Claude sends a fix round into the
+   same conversation.
 4. Only Claude commits. Writers never run git write commands.
 
 ## Requirements
@@ -31,7 +34,7 @@ search arXiv and OpenAlex and read papers through agy's science plugins.
 | | Needed for |
 |---|---|
 | [Claude Code](https://claude.com/claude-code) | everything |
-| [Antigravity CLI](https://antigravity.google/docs/cli/install) (`agy`), signed in | Neon as the writer |
+| [Antigravity CLI](https://antigravity.google/docs/cli/install) (`agy`), signed in | Neon and agy's Sonnet as writers |
 | Python 3.10+ and git | `scripts/neon.py` (standard library only) |
 | [uv](https://docs.astral.sh/uv/) | only for literature mode (`--lit`) |
 | `OPENALEX_API_KEY` in `~/.env` | optional; more reliable paper downloads |
@@ -42,7 +45,13 @@ search arXiv and OpenAlex and read papers through agy's science plugins.
 git clone https://github.com/oguzhanorhan/neon-agents.git ~/.claude/skills/neon-agents
 ```
 
-Restart Claude Code. The skill appears as `neon-agents`.
+Restart Claude Code. The skill appears as `neon-agents`. Any other skills
+folder works too: the script finds its own files, and `SKILL.md` refers to the
+skill's base directory, not to a fixed path.
+
+On Windows, run the commands below with `python` instead of `python3` (there
+`python3` can be the Microsoft Store stub). The script reads and writes UTF-8
+whatever the system code page is.
 
 ## Set up a project
 
@@ -54,12 +63,19 @@ python3 ~/.claude/skills/neon-agents/scripts/neon.py init
 
 This creates `.neon/` for briefs and run records, and adds `GEMINI.md`, `.neon/`
 and `.licenses/` to `.git/info/exclude`. That file is local to your clone, so
-none of them is ever committed.
+none of them is ever committed. The repository needs at least one commit: the
+guards compare against it.
 
 Then write a `GEMINI.md` in the project root, starting from
-`templates/GEMINI.md`. It is the rulebook for both writers: test commands,
+`templates/GEMINI.md`. It is the rulebook for all writers: test commands,
 conventions, files that must not be touched, and the contracts that the tests
-pin. agy loads it automatically. The Sonnet fallback is told to read it.
+pin. agy loads it automatically. The Claude Code fallback is told to read it.
+
+**Your code leaves your machine.** A writer can read every file in the
+repository, and what it reads goes to the model provider behind it (Google for
+Neon, agy's Claude provider for agy Sonnet). Do not use the skill on a
+repository that holds credentials, personal data or results you may not share,
+or keep those outside the repository.
 
 ## Use
 
@@ -69,12 +85,14 @@ In Claude Code, describe the work and ask for Neon. For example:
 
 Claude writes the brief, dispatches it, reviews the result and reports back.
 
-**Effort.** Both writers default to `xhigh`.
+**Effort.** Neon and the Claude Code subagent default to `xhigh`; agy's Sonnet
+to `high`, its maximum. Neon takes `low`, `medium`, `high` or `xhigh`.
 
 | Say | Effect |
 |---|---|
 | `effort=high` | both writers use `high` for this session |
-| `neon=high` or `sonnet=high` | only that writer changes |
+| `neon=medium` or `sonnet=high` | only that writer changes |
+| "for this project" | Claude runs `neon.py config --scope project --neon-effort high` |
 | "make it permanent" | Claude runs `neon.py config --neon-effort high --sonnet-effort high` |
 
 **Literature mode.** For new physics, Claude first sends a research brief with
@@ -85,22 +103,55 @@ those sources against the PDFs before any code is written. See
 
 ## Safety
 
-These are enforced by the script and agy, not just asked for:
+Two layers. The first is a **best-effort deny list**: the writer's agy session
+refuses deletions, git write commands and package installs by command name
+(`agy-settings.json`; add project rules in `.neon/agy-settings.json`). It
+cannot cover every way to reach the same effect, so the second layer is what
+you rely on: **guards that compare the repository before and after every
+run**, whoever the writer was.
 
-- **Blocked commands.** Neon's agy session denies `rm`, git write commands
-  (`commit`, `push`, `add`, `reset`, `checkout`, `stash`, ...) and package
-  installs. The list is in `agy-settings.json`; add project rules in
-  `.neon/agy-settings.json`.
-- **Change tracking.** Every run snapshots the working tree before and after,
-  and flags:
-  - files changed outside the brief's `## Scope`;
-  - deleted files;
-  - a moved `HEAD` or a branch switch.
-- **Quota check before every dispatch.** If Neon's 5-hour quota is below 5 %, or
-  its weekly quota below 2 %, the run stops with exit code 75 and Claude moves
-  the task to Sonnet.
+- **Files.** Changed outside the brief's `## Scope`; deleted, tracked or
+  untracked; and changes to protected files that git ignores (`GEMINI.md`,
+  `.env*`, `.neon/agy-settings.json`, `.neon/config.json`; extend the list
+  with `protected_paths`).
+- **git state.** A moved `HEAD`, a branch switch, any created, moved or deleted
+  branch, tag or stash, a changed index (something was staged) and a changed
+  repository config. A moved remote-tracking ref is reported without counting
+  as a violation, because a fetch does that.
+- **Scope is required.** A brief without `## Scope` bullets is refused (exit
+  code 78), because nothing could be checked. Files written by another run that
+  overlapped in time are listed under `attributed_to_other_runs` and kept out
+  of this run's diff.
+- **Quota check before every dispatch.** Below 5 % of the 5-hour quota (15 % for
+  a literature run) or 2 % of the weekly quota, the run stops with exit code 75
+  and the task moves to the next writer. A quota-looking error during a run
+  counts only when `agy usage` confirms it. If the quota cannot be read, the
+  run starts and says so in `quota_warning`.
+- **Timeouts and interrupts stop everything.** When agy reaches its time limit
+  the run ends with exit code 124 and keeps its `conversation_id`, so it can be
+  resumed. If agy hangs, or the script is interrupted, it stops agy together
+  with every process agy started.
+- **A result is always written.** `result.json` exists and the run is marked
+  finished even when the script fails or is interrupted part-way.
 - **Silent failures are caught.** agy can exit 0 with an empty reply when a tool
   was denied; the script reports this as exit code 76.
+- **Undo.** `revert --run <id>` puts the files a run changed back to their
+  state before it, byte for byte, and leaves files you edited since alone.
+- **Watched folders outside the repository.** The skill's own folder (the
+  dispatcher, its deny list, its settings) is compared before and after every
+  run; `watch_paths` adds other folders. A change is a violation.
+- **Isolation on request.** `run --worktree` gives the writer its own git
+  worktree. Nothing reaches your working tree until you `apply` the reviewed
+  change, and parallel tasks can no longer mix their diffs.
+- **Claims are checked.** agy's event stream records every command the writer
+  ran, with its exit code (`commands_run`). With `--structured-report` the
+  report is JSON, and the files and commands it claims are compared with the
+  diff and with that list (`report_check`).
+
+What the guards cannot see: writes outside the repository that are not in a
+watched folder, git-ignored files that are not on the protected list, and your
+own edits made while a run was active (they look like the writer's).
+`run --sandbox` passes agy's sandbox flag for the first.
 
 ## Commands
 
@@ -109,58 +160,122 @@ Claude runs these for you. They are listed here for reference and debugging.
 ```bash
 N="python3 ~/.claude/skills/neon-agents/scripts/neon.py"
 $N init                                    # prepare the current project
-$N quota                                   # Neon quota; exit 75 = use Sonnet
-$N run --task .neon/tasks/T.md [--effort high] [--lit]
-$N run --resume <conversation_id> --message-file fix.md --task-scope-from <run_id>
-$N fallback-prompt --task .neon/tasks/T.md # prompt for the Sonnet subagent
-$N snapshot --task .neon/tasks/T.md        # before a Sonnet run
-$N collect --run <run_id>                  # after a Sonnet run
-$N config [--neon-effort high|xhigh] [--sonnet-effort high|xhigh]
+$N quota [--writer sonnet] [--lit]         # exit 75 = do not use that writer
+$N run --task .neon/tasks/T.md [--effort high] [--lit] [--writer sonnet] [--sandbox]
+$N run --resume <conversation_id> --message-file fix.md   # scope, model, worktree: that conversation's last run
+$N run --task .neon/tasks/T.md --plan      # read-only planning round, no edits
+$N run --task .neon/tasks/T.md --worktree  # isolated: the change stays in .neon/worktrees/<run_id>
+$N apply --run <run_id> [--force]          # copy an isolated change into the working tree
+$N run --task .neon/tasks/T.md --structured-report   # JSON report, checked against the diff
+$N status                                  # recent runs, review decisions, active runs
+$N conversations                           # the project's agy conversations and their runs
+$N verify --run <run_id>                   # run the brief's Acceptance commands
+$N diff --task .neon/tasks/T.md            # one diff across all rounds of a task
+$N mark --run <run_id> --state accepted    # or rejected
+$N revert --run <run_id> [paths] [--force]
+$N fallback-start --task .neon/tasks/T.md  # snapshot + prompt for the Sonnet subagent
+$N collect --run <run_id> --report-file reply.md   # after that subagent
+$N clean [--keep-days 14] [--dry-run] [--conversations]   # old runs, worktrees, optionally agy conversations
+$N config [--scope user|project|session] [--neon-effort ..] [--weekly-min ..]
+$N --version
 ```
 
+`--project <dir>` works before or after the subcommand. `snapshot` and
+`fallback-prompt` still exist; `fallback-start` does both.
+
 Each run leaves `.neon/runs/<run_id>/` with `result.json`, `report.md`,
-`changes.diff`, `prompt.md` and the agy logs.
+`changes.diff`, `prompt.md`, the agy logs and `agy_events.jsonl`, agy's event
+stream. Because of that stream a run that is stopped half-way still has its
+conversation id and the text it had written so far.
 
 | Exit | Meaning |
 |---|---|
 | 0 | done; ready for review |
-| 75 | Neon quota exhausted; use the Sonnet fallback |
+| 1 | error or interrupted; see `error` and `note` in `result.json` |
+| 75 | that writer's quota is exhausted; use the next fallback |
 | 76 | empty reply; a command was denied in headless mode |
-| 77 | guard violation (scope, deletion, `HEAD` moved) |
-| 78 | missing `GEMINI.md`, `agy` or `uv` |
-| 79 | too many Neon runs active (default limit 2) |
-| 124 | timeout |
+| 77 | guard violation (scope, deletion, protected file, git state) |
+| 78 | missing `GEMINI.md`, `agy` or `uv`; a repository without a commit; an invalid config value; or a brief without `## Scope` |
+| 79 | too many agy runs active (default limit 2) |
+| 124 | timeout; resume the `conversation_id` or split the task |
 
 ## Configuration
 
-`config.json`:
+Settings are layered, later wins: built-in defaults, `config.json` (shipped),
+`config.local.json` in the skill folder (this machine; written by
+`neon.py config`, ignored by git, so `git pull` never conflicts), the project's
+`.neon/config.json` (`config --scope project`), and `.neon/session.json`
+(`config --scope session`, expires after `session_override_hours`). Invalid
+values are refused with exit code 78.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `neon_effort` / `sonnet_effort` | `xhigh` | default effort per writer (`high` or `xhigh`) |
-| `neon_5h_min_remaining` | `0.05` | below this 5-hour fraction, fall back to Sonnet |
-| `neon_weekly_min_remaining` | `0.02` | below this weekly fraction, fall back to Sonnet |
-| `timeout_seconds` | `3600` | per Neon run |
-| `max_concurrent_neon` | `2` | parallel Neon runs |
+| `neon_effort` | `xhigh` | `low`, `medium`, `high` or `xhigh` |
+| `sonnet_effort` | `xhigh` | effort of the Claude Code Sonnet subagent |
+| `agy_sonnet_effort` | `high` | effort of agy's Sonnet (`low`, `medium`, `high`) |
+| `neon_model_prefix` / `agy_sonnet_model_prefix` | `gemini-4-neon-` / `claude-sonnet-5-5-` | model name = prefix + effort; change these when agy renames a model |
+| `neon_5h_min_remaining` | `0.05` | below this 5-hour fraction, fall back |
+| `neon_5h_min_remaining_lit` | `0.15` | the same threshold for `--lit` runs |
+| `neon_weekly_min_remaining` | `0.02` | below this weekly fraction, fall back |
+| `timeout_seconds` | `3600` | per agy run |
+| `max_concurrent_neon` | `2` | parallel agy runs |
+| `fallback_active_max_seconds` | `14400` | a fallback snapshot that was never collected stops counting as an active run after this long |
+| `session_override_hours` | `12` | lifetime of `config --scope session` settings |
+| `max_inline_prompt_chars` | `20000` | longer prompts are handed to agy as a file reference |
+| `agy_sandbox` | `false` | pass `--sandbox` to agy on every run |
+| `protected_paths` | `GEMINI.md`, `.env`, `.env.*`, `.neon/agy-settings.json`, `.neon/config.json` | git-ignored files no writer may change |
+| `ai_trace_check` | `true` | list added lines that name an AI tool as `ai_trace_hits` |
+| `keep_runs_days` | `14` | default age for `clean` |
+| `agy_output_format` | `stream-json` | `json` switches back to a single reply without the event stream |
+| `structured_report` | `false` | ask for a JSON report on every run |
+| `isolate_runs` | `false` | run every new task in its own worktree |
+| `watch_paths` | `[]` | folders outside the repository to compare before and after a run |
+| `watch_max_files` | `5000` | cap per watched folder |
+
+A project can replace the report schema with `.neon/report-schema.json`.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Standard library only. The tests never start agy: a fake writer edits a
+throwaway git repository. They run on Linux and Windows in CI
+(`.github/workflows/tests.yml`).
 
 ## Good to know
 
 - In agy the effort is part of the model name (`gemini-4-neon-xhigh`).
   Combining a model name with `--effort` is an error.
-- agy's Sonnet stops at `high`, so the `xhigh` fallback runs as a Claude Code
+- agy's Sonnet stops at `high`, so an `xhigh` fallback runs as a Claude Code
   subagent and uses your Claude plan's quota.
+- Neon shares one agy quota with the other Gemini models; agy's Claude models
+  have a separate one. That is why agy's Sonnet is a useful first fallback.
 - A literature run costs much more than a code task: about 9 % of Neon's 5-hour
   quota for two research questions, against 2 to 3 % for a small code task.
-- All writers share one working tree, so parallel briefs need separate `Scope`s.
+  Every result records `quota_used`, so you can measure your own.
+- All writers share one working tree, so parallel briefs need separate `Scope`s,
+  and you should not edit or commit while a run is active. `--worktree` lifts
+  both limits. An isolated run starts from the last commit: uncommitted work is
+  not in it.
+- `clean --conversations` deletes conversations from agy's own store. Only the
+  ones whose runs are being removed and that no kept run uses.
+- Whether a project hides or discloses which tool wrote a change is the
+  project's decision: the rule lives in its `GEMINI.md` (see the template), and
+  `ai_trace_hits` only reports.
 
 ## Files
 
 ```
 SKILL.md                    instructions Claude follows
-scripts/neon.py             dispatcher: quota, guards, runs, fallback
-agy-settings.json           commands denied to Neon
-config.json                 defaults
+scripts/neon.py             dispatcher: quota, guards, runs, fallback, revert
+tests/test_neon.py          tests for the dispatcher
+agy-settings.json           commands denied to the writers
+config.json                 shipped defaults
+config.local.json           your machine's settings (created on demand, not tracked)
 references/brief-template.md
 references/science.md       literature workflow and source checking
 templates/GEMINI.md         starting point for a project's writer rules
+CHANGELOG.md
 ```
