@@ -1321,6 +1321,85 @@ class ConversationTests(RepoCase):
         deleter.assert_not_called()
 
 
+# ------------------------------------------------------------ literature runs
+class LitRunTests(RepoCase):
+    """agy runs the writer's commands where they cannot write outside the
+    project, and uv keeps its cache in the user's profile: the science skills'
+    `uv run` scripts then fail before they start."""
+
+    def lit_run(self, *extra):
+        seen = {}
+
+        def writer(cmd, cwd, timeout):
+            seen["cache"] = os.environ.get("UV_CACHE_DIR")
+            return 0, agy_reply(), "", False
+
+        with mock.patch.dict(os.environ), mock.patch.object(neon, "find_uv", return_value="uv"):
+            os.environ.pop("UV_CACHE_DIR", None)
+            code, printed, _ = self.cli("run", "--task", str(self.brief()), *extra, writer=writer)
+        return code, printed, seen
+
+    def test_literature_run_gives_uv_a_cache_inside_the_project(self):
+        code, _, seen = self.lit_run("--lit")
+
+        self.assertEqual(code, neon.EXIT_OK)
+        self.assertEqual(Path(seen["cache"]), self.repo / ".neon" / "uv-cache")
+        self.assertTrue((self.repo / ".neon" / "uv-cache").is_dir())
+
+    def settings_of(self, *extra, log_line=None):
+        seen = {}
+
+        def writer(cmd, cwd, timeout):
+            seen["settings"] = json.loads(
+                Path(cmd[cmd.index("--settings") + 1]).read_text(encoding="utf-8"))
+            if log_line:
+                Path(cmd[cmd.index("--log-file") + 1]).write_text(log_line, encoding="utf-8")
+            return 0, agy_reply(), "", False
+
+        with mock.patch.dict(os.environ), mock.patch.object(neon, "find_uv", return_value="uv"):
+            _, printed, _ = self.cli("run", "--task", str(self.brief()), *extra, writer=writer)
+        return seen["settings"].get("permissions", {}).get("allow", []), printed
+
+    def test_literature_run_may_read_the_package_index_and_arxiv(self):
+        allow, _ = self.settings_of("--lit")
+
+        for host in ("pypi.org", "files.pythonhosted.org", "arxiv.org", "export.arxiv.org"):
+            self.assertIn(f"read_url({host})", allow)
+
+    def test_ordinary_run_gets_no_network_grant(self):
+        allow, _ = self.settings_of()
+
+        self.assertEqual([rule for rule in allow if rule.startswith("read_url(")], [])
+
+    def test_project_can_add_a_literature_host(self):
+        self.write(".neon/config.json", json.dumps({"lit_allow_hosts": ["journals.aps.org"]}))
+
+        allow, _ = self.settings_of("--lit")
+
+        self.assertIn("read_url(journals.aps.org)", allow)
+        self.assertIn("read_url(pypi.org)", allow)
+
+    def test_host_the_sandbox_refused_is_named_in_the_result(self):
+        line = ("I1215 00:02:41.481362    2069 policy_cel.go:287] sandbox proxy refused "
+                "HTTP GET pypi.org (rule: http_default_deny)\n")
+
+        _, printed = self.settings_of(log_line=line * 2)
+
+        self.assertEqual(printed["network_refused"], ["pypi.org"])
+
+    def test_ordinary_run_leaves_uv_alone(self):
+        _, _, seen = self.lit_run()
+
+        self.assertIsNone(seen["cache"])
+
+    def test_uv_cache_is_left_alone_when_the_setting_is_empty(self):
+        self.write(".neon/config.json", json.dumps({"lit_uv_cache_dir": ""}))
+
+        _, _, seen = self.lit_run("--lit")
+
+        self.assertIsNone(seen["cache"])
+
+
 # ------------------------------------------- records and briefs are untrusted
 class UntrustedStateTests(RepoCase):
     """A writer can edit everything under .neon/: nothing read from there may

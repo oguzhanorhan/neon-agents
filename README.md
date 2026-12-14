@@ -243,6 +243,8 @@ concurrency limit.
 | `isolate_runs` | `false` | run every new task in its own worktree |
 | `watch_paths` | `[]` | folders outside the repository to compare before and after a run |
 | `watch_max_files` | `5000` | cap per watched folder |
+| `lit_uv_cache_dir` | `.neon/uv-cache` | uv's cache during a `--lit` run (agy's sandbox cannot write outside the project); `""` leaves uv alone |
+| `lit_allow_hosts` | `pypi.org`, `files.pythonhosted.org`, `arxiv.org`, `export.arxiv.org`, `api.openalex.org` | hosts a `--lit` run may read through agy's sandbox proxy |
 
 A project can replace the report schema with `.neon/report-schema.json`.
 

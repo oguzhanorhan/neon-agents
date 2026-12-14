@@ -19,6 +19,25 @@ Not relevant here: biorxiv, europepmc, pubmed, clinical-trials, openfda,
 uberon, ncbi-taxonomy, predictingthepast, the viewer skills (interactive) and
 `workflow-skill-creator`.
 
+Which of these exist depends on the installed plugin version: agy 1.5.30 on
+Windows had the two search skills but neither `paper-finder` nor
+`paper-processing`. The writer reports a missing skill; the arXiv skill's own
+`download_paper.py` covers arXiv papers.
+
+agy runs the writer's commands in a sandbox: they cannot write outside the
+project, and a proxy refuses every HTTP request that no rule allows. A `--lit`
+run therefore gets two things from `neon.py`:
+
+- `UV_CACHE_DIR` inside the project (`lit_uv_cache_dir`, default
+  `.neon/uv-cache`), because uv's own cache is in the user's profile;
+- `read_url(<host>)` rules for the hosts in `lit_allow_hosts` (default: the
+  Python package index, arXiv and OpenAlex).
+
+A paper on another host (a publisher's open-access PDF) needs that host added
+to `lit_allow_hosts` in `.neon/config.json`. The result lists the hosts the
+proxy refused as `network_refused`: read it when a literature run comes back
+without its papers.
+
 Prerequisites: `uv` on PATH (`neon.py run --lit` refuses to start without it).
 An `OPENALEX_API_KEY` in `~/.env` is optional; without it OpenAlex uses a shared
 budget and some PDF downloads fail. The skills write license and terms notes to
@@ -29,7 +48,9 @@ budget and some PDF downloads fail. The skills write license and terms notes to
 
 A literature run is far heavier than a code task: a two-question research
 brief took about 15 minutes and roughly 9 % of Neon's 5-hour quota at xhigh,
-against 2 to 3 % for a small code task. Keep research briefs to two or three
+against 2 to 3 % for a small code task. With agy's Sonnet at `low`, fetching
+one arXiv paper and answering two questions from it took under a minute and
+about 10 % of that writer's 5-hour quota. Keep research briefs to two or three
 precise questions, run `$N quota --lit` first, and do not run two `--lit` tasks
 in parallel. `--lit` raises the 5-hour threshold a run needs
 (`neon_5h_min_remaining_lit`, default 15 %), and every result records what the

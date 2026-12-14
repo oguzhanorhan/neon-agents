@@ -114,12 +114,20 @@ DEFAULT_CONFIG = {
     # skill's own folder is always watched.
     "watch_paths": [],
     "watch_max_files": 5000,
+    # Where uv keeps its cache during a --lit run, relative to the project.
+    # agy runs the writer's commands where they cannot write outside the
+    # project, and uv's own cache is in the user's profile. "" leaves uv alone.
+    "lit_uv_cache_dir": ".neon/uv-cache",
+    # Hosts a --lit run may read. agy's sandbox proxy refuses every HTTP request
+    # that no rule allows, the package index of the skills' scripts included.
+    "lit_allow_hosts": ["pypi.org", "files.pythonhosted.org", "arxiv.org",
+                        "export.arxiv.org", "api.openalex.org"],
 }
 OUTPUT_FORMATS = ("stream-json", "json")
 # Lists a config layer can extend but never shorten, and the only keys the
 # short-lived session layer may set: a file inside the project (which a writer
 # can reach) must not be able to switch a guard off.
-ADDITIVE_KEYS = ("protected_paths", "watch_paths")
+ADDITIVE_KEYS = ("protected_paths", "watch_paths", "lit_allow_hosts")
 SESSION_KEYS = ("neon_effort", "sonnet_effort", "agy_sonnet_effort", "neon_5h_min_remaining",
                 "neon_weekly_min_remaining", "neon_5h_min_remaining_lit", "timeout_seconds",
                 "max_concurrent_neon")
@@ -167,7 +175,7 @@ REPORT_SCHEMA = {
 }
 SUMMARY_KEYS = ("run_id", "writer", "model", "status", "exit_code", "conversation_id",
                 "seconds", "worktree", "changed_files", "attributed_to_other_runs", "guards",
-                "denied_tools", "ai_trace_hits", "lit_changes", "report_check",
+                "denied_tools", "network_refused", "ai_trace_hits", "lit_changes", "report_check",
                 "partial_report", "quota_used", "quota_warning", "error", "note", "next",
                 "report_file", "diff_file")
 
@@ -1224,8 +1232,24 @@ def cmd_config(a) -> int:
     return EXIT_OK
 
 
-def merged_settings(root: Path, run_dir: Path) -> Path:
+REFUSED_RE = re.compile(r"sandbox proxy refused \S+ \S+ (\S+)")
+
+
+def network_refused(log_file: Path) -> list[str]:
+    """Hosts agy's sandbox proxy refused during the run, from its log."""
+    try:
+        text = log_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return sorted(set(REFUSED_RE.findall(text)))
+
+
+def merged_settings(root: Path, run_dir: Path, read_hosts=()) -> Path:
     base = json.loads(read_text(BASE_SETTINGS))
+    for host in read_hosts:
+        allow = base.setdefault("permissions", {}).setdefault("allow", [])
+        if f"read_url({host})" not in allow:
+            allow.append(f"read_url({host})")
     proj = neon_dir(root) / "agy-settings.json"
     if proj.exists():
         extra = json.loads(read_text(proj))
@@ -1562,12 +1586,18 @@ def cmd_run(a) -> int:
         timeout = a.timeout or cfg["timeout_seconds"]
         log_file = run_dir / "agy.log"
         fmt = cfg["agy_output_format"]
+        if a.lit and cfg.get("lit_uv_cache_dir"):
+            cache = root / str(cfg["lit_uv_cache_dir"])
+            cache.mkdir(parents=True, exist_ok=True)
+            os.environ["UV_CACHE_DIR"] = str(cache)   # agy and its commands inherit it
+            os.environ.setdefault("UV_LINK_MODE", "copy")   # hardlinks fail in the sandbox
         # Always auto mode. agy's plan mode asks for a review before every shell
         # command, read-only ones included, and a headless run cannot answer: the
         # round would end empty. A planning round is kept read-only by its prompt
         # and by the guards, which then flag any change at all.
         cmd = [agy, "-p", inline, "--model", model, "--mode", "auto",
-               "--settings", str(merged_settings(root, run_dir)),
+               "--settings", str(merged_settings(
+                   root, run_dir, cfg.get("lit_allow_hosts") or [] if a.lit else [])),
                "--output-format", fmt, "--log-file", str(log_file),
                "--print-timeout", f"{timeout}s"]
         if structured:
@@ -1619,6 +1649,7 @@ def cmd_run(a) -> int:
                                 or a.resume or conversation_from_log(log_file)),
             "usage": agy_data.get("usage"), "error": agy_data.get("error"),
             "denied_tools": info.get("denied", []),
+            "network_refused": network_refused(log_file),
             "report_file": str(run_dir / "report.md"),
         })
         if stream.get("commands_run"):
