@@ -88,11 +88,11 @@ Every run writes `.neon/runs/<run_id>/`: `result.json`, `report.md`, `changes.di
 
 - `result.json`: `status`, `denied_tools`, `quota_warning`, `tree_dirty_at_start`, and `guards`:
   - `head_moved`, `branch_changed`, `refs_changed` (a branch, tag or stash was created, moved or deleted), `index_changed` (something was staged), `git_config_changed`: a git write happened. `remote_refs_changed` is informational (a fetch does that).
-  - `out_of_scope`, `deleted_files`, `protected_changed` (`GEMINI.md`, `.env*`, `.neon/agy-settings.json`, `.neon/config.json`: files git ignores but no writer may touch).
+  - `out_of_scope`, `deleted_files`, `protected_changed`: files git ignores but no writer may touch (`GEMINI.md`, `.env*`, and what the dispatcher itself obeys under `.neon/`: `config.json`, `session.json`, `agy-settings.json`, `report-schema.json` and the existing briefs in `tasks/`). A brief you add during a run is fine; one you edit during a run is flagged like the writer's edit would be.
   - `outside_changed`: a watched file outside the repository changed (this skill's own folder, always; plus the project's `watch_paths`). Stop and tell the user.
 - `commands_run` lists every shell command the writer ran with its exit code: compare it with the report's *Verification* section. With `--structured-report`, `report_check` does that for you: `claimed_not_changed`, `changed_not_claimed`, `commands_not_run`. Any entry there is a question for the fix round.
-- The full `changes.diff`; after several rounds, `$N diff --task T.md`. Files under `attributed_to_other_runs` belong to a run that overlapped this one: review them with their own run.
-- `$N verify --run <run_id>` re-runs the Acceptance commands; the writer's "passed" is a claim, not evidence. `NO_COMMANDS` means nothing was checked: run the checks by hand. Run the project's full suite before accepting a batch.
+- The full `changes.diff`; after several rounds, `$N diff --task T.md`. Files under `attributed_to_other_runs` belong to a run that overlapped this one: review them with their own run, and check that each run id named there is one you dispatched.
+- `$N verify --run <run_id>` re-runs the Acceptance commands as they were recorded when the run was dispatched; the writer's "passed" is a claim, not evidence. `NO_COMMANDS` means nothing was checked: run the checks by hand. `BRIEF_CHANGED` means the brief's commands differ from the recorded ones and nothing was run: read both lists, and pass `--use-current-brief` only if the edit is yours. Run the project's full suite before accepting a batch.
 - Physics: the equation matches its cited source (see `references/science.md`), units are stated, and a limiting-case test exists. For a `--lit` run, compare `lit_changes` with the report's list of downloaded papers.
 - Tool marks, if the project's `GEMINI.md` forbids them: `ai_trace_hits` lists added lines that name an AI tool. To re-check by hand: `grep -n -i -w -E 'gemini|claude|chatgpt|copilot|llm|ai-generated|language model' <changed files>`.
 - Each item under the report's *Open questions / risks* gets resolved: by a fix round, or by asking the user if it is a design decision.
@@ -120,6 +120,7 @@ For new physics, run a research brief with `--lit` first, vet the sources, then 
 - **git-ignored files other than the protected ones** (build outputs, caches, data folders). Add paths that matter to `protected_paths` in `.neon/config.json`.
 - **The deny list is best-effort**: it blocks named commands, not every way to reach the same effect (a script, another shell). The after-the-fact guards are the real check, so read them on every run.
 - **Your own edits during a run** look like the writer's.
+- **A writer that sets out to deceive.** The guards catch mistakes and broken rules; they are not a security boundary. Everything under `.neon/` is within the writer's reach. The dispatcher therefore keeps the baseline of a `run` in memory, records the Acceptance commands before the writer starts, refuses record paths that leave the repository and lets no project file switch a guard off, but a fallback run's baseline (`fallback-start` ... `collect`) is on disk, and a forged "active run" record could claim someone else's files. For code you do not trust at all, use `--sandbox` or a container.
 
 ## Common mistakes
 

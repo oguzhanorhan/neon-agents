@@ -148,6 +148,15 @@ run**, whoever the writer was.
   report is JSON, and the files and commands it claims are compared with the
   diff and with that list (`report_check`).
 
+**What this is not.** The guards catch a writer's mistakes and broken rules.
+They are not a security boundary against a writer that sets out to deceive:
+it runs with your rights and can reach everything under `.neon/`. The
+dispatcher limits what that buys (the baseline of a run is held in memory,
+the Acceptance commands `verify` runs are recorded before the writer starts,
+paths read from run records may not leave the repository, and files inside
+the project cannot switch a guard off), but for code or prompts you do not
+trust, run with `--sandbox` or inside a container.
+
 What the guards cannot see: writes outside the repository that are not in a
 watched folder, git-ignored files that are not on the protected list, and your
 own edits made while a run was active (they look like the writer's).
@@ -206,7 +215,10 @@ Settings are layered, later wins: built-in defaults, `config.json` (shipped),
 `neon.py config`, ignored by git, so `git pull` never conflicts), the project's
 `.neon/config.json` (`config --scope project`), and `.neon/session.json`
 (`config --scope session`, expires after `session_override_hours`). Invalid
-values are refused with exit code 78.
+values are refused with exit code 78. A layer can add to `protected_paths` and
+`watch_paths` but not shorten them, can switch `agy_sandbox` on but not off,
+and the session layer only carries efforts, thresholds, the timeout and the
+concurrency limit.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -223,7 +235,7 @@ values are refused with exit code 78.
 | `session_override_hours` | `12` | lifetime of `config --scope session` settings |
 | `max_inline_prompt_chars` | `20000` | longer prompts are handed to agy as a file reference |
 | `agy_sandbox` | `false` | pass `--sandbox` to agy on every run |
-| `protected_paths` | `GEMINI.md`, `.env`, `.env.*`, `.neon/agy-settings.json`, `.neon/config.json` | git-ignored files no writer may change |
+| `protected_paths` | `GEMINI.md`, `.env`, `.env.*`, and under `.neon/`: `agy-settings.json`, `config.json`, `session.json`, `report-schema.json`, `tasks/**/*` | git-ignored files no writer may change |
 | `ai_trace_check` | `true` | list added lines that name an AI tool as `ai_trace_hits` |
 | `keep_runs_days` | `14` | default age for `clean` |
 | `agy_output_format` | `stream-json` | `json` switches back to a single reply without the event stream |

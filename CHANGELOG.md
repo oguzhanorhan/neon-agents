@@ -23,6 +23,12 @@
   `clean --conversations` deletes those of the removed runs. `clean` also
   removes the worktrees of removed runs.
 - MIT license file.
+- Hardening against a writer that edits `.neon/`: paths and worktrees read
+  from run records may not leave the repository, `verify` runs the Acceptance
+  commands recorded at dispatch and refuses changed ones (`BRIEF_CHANGED`),
+  existing briefs and `.neon/session.json` are protected files, project and
+  session config can extend the protected lists but not shorten them, and the
+  baseline of a run is held in memory.
 
 ## 0.2.0
 

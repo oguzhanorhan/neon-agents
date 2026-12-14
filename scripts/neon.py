@@ -96,8 +96,12 @@ DEFAULT_CONFIG = {
     "max_inline_prompt_chars": 20000,
     "agy_sandbox": False,
     # Files git ignores but a writer must never touch; globs relative to the root.
+    # The .neon entries are what this script itself obeys: settings, the report
+    # schema and the briefs, whose Acceptance commands `verify` runs.
     "protected_paths": ["GEMINI.md", ".env", ".env.*",
-                        ".neon/agy-settings.json", ".neon/config.json"],
+                        ".neon/agy-settings.json", ".neon/config.json",
+                        ".neon/session.json", ".neon/report-schema.json",
+                        ".neon/tasks/**/*"],
     "ai_trace_check": True,
     "keep_runs_days": 14,
     # stream-json gives the conversation id at once, the commands the writer ran
@@ -112,6 +116,13 @@ DEFAULT_CONFIG = {
     "watch_max_files": 5000,
 }
 OUTPUT_FORMATS = ("stream-json", "json")
+# Lists a config layer can extend but never shorten, and the only keys the
+# short-lived session layer may set: a file inside the project (which a writer
+# can reach) must not be able to switch a guard off.
+ADDITIVE_KEYS = ("protected_paths", "watch_paths")
+SESSION_KEYS = ("neon_effort", "sonnet_effort", "agy_sonnet_effort", "neon_5h_min_remaining",
+                "neon_weekly_min_remaining", "neon_5h_min_remaining_lit", "timeout_seconds",
+                "max_concurrent_neon")
 FRACTION_KEYS = ("neon_5h_min_remaining", "neon_weekly_min_remaining",
                  "neon_5h_min_remaining_lit")
 POSITIVE_KEYS = ("timeout_seconds", "max_concurrent_neon", "fallback_active_max_seconds",
@@ -235,17 +246,31 @@ def validate_config(cfg: dict) -> None:
         raise PrereqError("config: " + "; ".join(problems))
 
 
+def _merge_layer(cfg: dict, layer: dict) -> None:
+    for key, value in layer.items():
+        if key in ADDITIVE_KEYS and isinstance(value, list) and isinstance(cfg.get(key), list):
+            cfg[key] = cfg[key] + [v for v in value if v not in cfg[key]]
+        elif key == "agy_sandbox":
+            cfg[key] = bool(cfg.get(key)) or bool(value)   # a layer can only switch it on
+        else:
+            cfg[key] = value
+
+
 def load_config(root: Path | None = None) -> dict:
     """Defaults < skill config.json < config.local.json < project < session."""
-    cfg = dict(DEFAULT_CONFIG)
-    cfg.update(_config_layer(CONFIG_PATH))
-    cfg.update(_config_layer(USER_CONFIG_PATH))
+    cfg = {k: list(v) if isinstance(v, list) else v for k, v in DEFAULT_CONFIG.items()}
+    _merge_layer(cfg, _config_layer(CONFIG_PATH))
+    _merge_layer(cfg, _config_layer(USER_CONFIG_PATH))
     if root is not None:
-        cfg.update(_config_layer(neon_dir(root) / "config.json"))
+        _merge_layer(cfg, _config_layer(neon_dir(root) / "config.json"))
         session = _config_layer(neon_dir(root) / "session.json")
-        age = time.time() - float(session.get("set_at") or 0)
-        if session and age < cfg.get("session_override_hours", 12) * 3600:
-            cfg.update(session.get("values") or {})
+        try:
+            age = time.time() - float(session.get("set_at") or 0)
+        except (TypeError, ValueError):
+            age = float("inf")
+        values = session.get("values")
+        if isinstance(values, dict) and age < cfg.get("session_override_hours", 12) * 3600:
+            _merge_layer(cfg, {k: v for k, v in values.items() if k in SESSION_KEYS})
     validate_config(cfg)
     return cfg
 
@@ -833,12 +858,37 @@ def remove_worktree(root: Path, path: Path) -> None:
     git(root, "worktree", "prune", check=False)
 
 
-def live_worktree(rec: dict) -> Path | None:
-    """The worktree of an isolated run that was neither applied nor discarded."""
-    path = rec.get("worktree")
-    if not path or rec.get("applied") or rec.get("discarded") or not Path(path).is_dir():
+def inside(root: Path, rel) -> Path | None:
+    """``root/rel``, or None when ``rel`` would leave ``root``.
+
+    Run records live under .neon/, which a writer can edit, so a path read from
+    one is untrusted input: it must never make this script touch a file outside
+    the repository.
+    """
+    text = str(rel or "")
+    path = Path(text)
+    if not text or path.is_absolute() or path.drive or ".." in path.parts:
         return None
-    return Path(path)
+    return root / path
+
+
+def trusted_worktree(root: Path, path) -> Path | None:
+    """``path`` if it is one of this project's own worktrees, else None."""
+    if not path:
+        return None
+    try:
+        resolved = Path(path).resolve()
+        home = (neon_dir(root) / "worktrees").resolve()
+    except OSError:
+        return None
+    return Path(path) if home in resolved.parents and resolved.is_dir() else None
+
+
+def live_worktree(root: Path, rec: dict) -> Path | None:
+    """The worktree of an isolated run that was neither applied nor discarded."""
+    if rec.get("applied") or rec.get("discarded"):
+        return None
+    return trusted_worktree(root, rec.get("worktree"))
 
 
 def worktree_runs(root: Path, worktree: str) -> list[tuple[Path, dict]]:
@@ -912,9 +962,11 @@ def ai_trace_hits(diff: bytes, paths: list[str], limit: int = 50) -> list[dict]:
 
 
 def collect_changes(root: Path, run_dir: Path, run_id: str, scope: list[str],
-                    cfg: dict | None = None) -> dict:
+                    cfg: dict | None = None, snap: dict | None = None) -> dict:
+    """``snap`` is the baseline. `run` passes the one it still holds in memory:
+    the copy on disk sits where the writer can reach it."""
     cfg = cfg or load_config(root)
-    snap = json.loads(read_text(run_dir / "snapshot.json"))
+    snap = snap or json.loads(read_text(run_dir / "snapshot.json"))
     before = snap["files"]
     now_files = list_files(root)
     now_set = set(now_files)
@@ -954,8 +1006,11 @@ def collect_changes(root: Path, run_dir: Path, run_id: str, scope: list[str],
 
     state_then, state_now = snap.get("git_state") or {}, git_state(root)
     prot_then, prot_now = snap.get("protected"), protected_files(root, cfg)
+    # A brief that appears during a run is the orchestrator preparing the next
+    # task; an existing brief that changes is not.
     protected_changed = [] if prot_then is None else sorted(
-        p for p in set(prot_then) | set(prot_now) if prot_then.get(p) != prot_now.get(p))
+        p for p in set(prot_then) | set(prot_now) if prot_then.get(p) != prot_now.get(p)
+        and not (p not in prot_then and p.startswith(".neon/tasks/")))
     out_then, out_now = snap.get("outside"), outside_listing(root, cfg)
     outside_changed = [] if out_then is None else sorted(
         p for p in set(out_then) | set(out_now) if out_then.get(p) != out_now.get(p))
@@ -1358,7 +1413,7 @@ def cmd_run(a) -> int:
     earlier = runs_of_conversation(root, a.resume) if a.resume else []
     prev = earlier[0] if earlier else {}
     # A fix round continues where the conversation worked: in its worktree, if it has one.
-    prev_work = live_worktree(prev)
+    prev_work = live_worktree(root, prev)
     isolate = bool(prev_work) or (not a.resume and not a.lit
                                   and bool(a.worktree or cfg["isolate_runs"]))
     plan = bool(a.plan)
@@ -1439,6 +1494,10 @@ def cmd_run(a) -> int:
         "task": str(brief_path) if brief_path else None, "resumed": a.resume,
         "lit": a.lit, "scope": scope, "started_ts": time.time(),
     }
+    if brief_path:
+        # Recorded before the writer starts: `verify` runs these, not whatever
+        # the brief says afterwards.
+        result["acceptance"] = acceptance_commands(brief)
     if quota_warning:
         result["quota_warning"] = quota_warning
     if plan:
@@ -1448,6 +1507,7 @@ def cmd_run(a) -> int:
     # In a read-only round nothing may change, whatever the brief's Scope allows.
     guard_scope = NO_WRITES if plan else scope
     work = root   # the folder the writer edits: the project, or its own worktree
+    snap = None
     snapshot_taken = False
     started = _dt.datetime.now()
     # Whatever happens below, result.json is written and the active record is closed.
@@ -1566,7 +1626,7 @@ def cmd_run(a) -> int:
                                   "quota left: treated as ERROR, not as a quota stop")
             else:
                 status = QUOTA_STATUS[writer]
-        changes = collect_changes(work, run_dir, run_id, guard_scope, cfg)
+        changes = collect_changes(work, run_dir, run_id, guard_scope, cfg, snap)
         if code == EXIT_OK and changes["guards"]["violation"]:
             status, code = "GUARD_VIOLATION", EXIT_GUARD
         result.update(changes)
@@ -1596,7 +1656,7 @@ def cmd_run(a) -> int:
     finally:
         if snapshot_taken and "guards" not in result:
             with contextlib.suppress(Exception):
-                result.update(collect_changes(work, run_dir, run_id, guard_scope, cfg))
+                result.update(collect_changes(work, run_dir, run_id, guard_scope, cfg, snap))
         result["seconds"] = round((_dt.datetime.now() - started).total_seconds(), 1)
         with contextlib.suppress(OSError):
             write_text(run_dir / "result.json", json.dumps(result, indent=2, ensure_ascii=False))
@@ -1624,7 +1684,8 @@ def start_fallback(root: Path, a, cfg: dict) -> tuple[str, Path, list[str], Path
     register_active(root, run_id, a.writer, scope, None, isolated=isolate)
     write_text(run_dir / "meta.json", json.dumps(
         {"task": str(brief_path), "scope": scope, "writer": a.writer,
-         "started_ts": time.time(), "worktree": str(work) if isolate else None}))
+         "started_ts": time.time(), "worktree": str(work) if isolate else None,
+         "acceptance": acceptance_commands(read_text(brief_path))}))
     return run_id, run_dir, scope, brief_path, work
 
 
@@ -1665,10 +1726,15 @@ def cmd_fallback_prompt(a) -> int:
 
 def cmd_collect(a) -> int:
     root = project_root(a.project)
-    run_dir = neon_dir(root) / "runs" / a.run
+    run_dir = run_folder(root, a.run)
     meta = json.loads(read_text(run_dir / "meta.json"))
     cfg = load_config(root)
-    work = Path(meta["worktree"]) if meta.get("worktree") else root
+    work = root
+    if meta.get("worktree"):
+        work = trusted_worktree(root, meta["worktree"])
+        if work is None:
+            raise PrereqError(f"run {a.run} names a worktree that is not under "
+                              f"{neon_dir(root) / 'worktrees'}: refusing to use it")
     changes = collect_changes(work, run_dir, a.run, meta["scope"], cfg)
     if a.report_file:
         shutil.copy2(a.report_file, run_dir / "report.md")
@@ -1676,6 +1742,7 @@ def cmd_collect(a) -> int:
     result = {"run_id": a.run, "writer": meta["writer"], "model": a.model,
               "effort": a.effort or cfg["sonnet_effort"], "task": meta["task"],
               "scope": meta["scope"], "started_ts": started_ts,
+              "acceptance": meta.get("acceptance"),
               "seconds": round(time.time() - started_ts, 1) if started_ts else None,
               "report_file": str(run_dir / "report.md") if a.report_file else None,
               **changes,
@@ -1723,8 +1790,15 @@ def cmd_status(a) -> int:
     return EXIT_OK
 
 
+def run_folder(root: Path, run_id: str) -> Path:
+    """The folder of a run; a run id is one folder name, never a path."""
+    if not run_id or Path(run_id).name != run_id or run_id in (".", ".."):
+        raise PrereqError(f"not a run id: {run_id!r}")
+    return neon_dir(root) / "runs" / run_id
+
+
 def load_result(root: Path, run_id: str) -> tuple[Path, dict]:
-    run_dir = neon_dir(root) / "runs" / run_id
+    run_dir = run_folder(root, run_id)
     rec = read_json(run_dir / "result.json")
     if not isinstance(rec, dict):
         raise PrereqError(f"no result for run {run_id} (for a fallback run, collect it first)")
@@ -1757,8 +1831,9 @@ def cmd_diff(a) -> int:
         raise PrereqError(f"no recorded run for {brief_path}")
     first_dir = runs[0][0]
     snap = json.loads(read_text(first_dir / "snapshot.json"))
-    paths = sorted({p for _, rec in runs for p in rec.get("changed_files") or []})
-    where = live_worktree(runs[-1][1]) or root   # an unapplied isolated task lives there
+    paths = sorted({p for _, rec in runs for p in rec.get("changed_files") or []
+                    if inside(root, p) is not None})
+    where = live_worktree(root, runs[-1][1]) or root   # an unapplied isolated task lives there
     diff, errors = build_diff(where, snap, first_dir / "pre_untracked", paths)
     out_file = runs[-1][0] / "task.diff"
     out_file.write_bytes(diff)
@@ -1775,19 +1850,32 @@ def cmd_verify(a) -> int:
     run_dir, where = None, root
     if a.run:
         run_dir, rec = load_result(root, a.run)
-        where = live_worktree(rec) or root   # an unapplied isolated run is checked in place
+        where = live_worktree(root, rec) or root   # an unapplied isolated run is checked in place
+    recorded = None
+    if run_dir is not None:
+        # A fix round has no brief of its own: use the round that started the task.
+        source = rec if rec.get("task") else next(
+            (r for r in runs_of_conversation(root, rec.get("conversation_id"))
+             if r.get("task")), {})
+        recorded = source.get("acceptance")
     if a.task:
         brief_path = Path(a.task).resolve()
     elif run_dir is not None:
-        task = rec.get("task") or next(
-            (r.get("task") for r in runs_of_conversation(root, rec.get("conversation_id"))
-             if r.get("task")), None)
-        if not task:
+        if not source.get("task"):
             raise PrereqError(f"run {a.run} has no brief on record; pass --task")
-        brief_path = Path(task)
+        brief_path = Path(source["task"])
     else:
         raise PrereqError("give --task, --run, or both")
     commands = acceptance_commands(read_text(brief_path))
+    if recorded is not None and commands != recorded and not a.use_current_brief:
+        # The brief sits where a writer can edit it, and these commands run with
+        # your rights: never run a command line that appeared after dispatch.
+        emit({"status": "BRIEF_CHANGED", "task": str(brief_path),
+              "recorded_at_dispatch": recorded, "in_the_brief_now": commands,
+              "next": "the Acceptance commands differ from the ones recorded when the run "
+                      "was dispatched; read both lists, then pass --use-current-brief if "
+                      "the change is yours"})
+        return EXIT_ERR
     checks = []
     for command in commands:
         t0 = time.time()
@@ -1830,7 +1918,7 @@ def original_bytes(root: Path, snap: dict, run_dir: Path, path: str) -> bytes | 
 def cmd_revert(a) -> int:
     root = project_root(a.project)
     run_dir, rec = load_result(root, a.run)
-    work = live_worktree(rec)
+    work = live_worktree(root, rec)
     if work is not None:
         # The change never reached the working tree: dropping the worktree undoes it.
         rounds = worktree_runs(root, rec["worktree"])
@@ -1848,7 +1936,10 @@ def cmd_revert(a) -> int:
     paths = a.paths or rec.get("changed_files") or []
     restored, removed, skipped = [], [], {}
     for p in paths:
-        target = root / p
+        target = inside(root, p)
+        if target is None:
+            skipped[p] = "not a path inside the repository"
+            continue
         if not a.force and p in post and fingerprint(target) != post[p]:
             skipped[p] = "edited after the run (use --force to overwrite)"
             continue
@@ -1889,13 +1980,14 @@ def cmd_apply(a) -> int:
     """Copy the change of an isolated run (all its rounds) into the working tree."""
     root = project_root(a.project)
     run_dir, rec = load_result(root, a.run)
-    work = live_worktree(rec)
+    work = live_worktree(root, rec)
     if work is None:
         raise PrereqError(f"run {a.run} has no worktree to apply: it was not isolated, or "
                           "its change was already applied or discarded")
     rounds = worktree_runs(root, rec["worktree"])
     base = json.loads(read_text(rounds[0][0] / "snapshot.json"))
-    paths = sorted({p for _, r in rounds for p in r.get("changed_files") or []})
+    paths = sorted({p for _, r in rounds for p in r.get("changed_files") or []
+                    if inside(root, p) is not None})
     # The writer started from a commit. A file that differs from that commit here
     # (edited or committed since, or uncommitted work from before) would be overwritten.
     conflicts = [p for p in paths if differs_from_commit(root, base["head"], p, p in base["files"])]
@@ -1979,7 +2071,7 @@ def cmd_clean(a) -> int:
     kept_worktrees = {r.get("worktree") for r in kept}
     kept_conversations = {r.get("conversation_id") for r in kept}
     worktrees = sorted({str(w) for _, _, r in removed
-                        if (w := live_worktree(r)) and r.get("worktree") not in kept_worktrees})
+                        if (w := live_worktree(root, r)) and r.get("worktree") not in kept_worktrees})
     conversations = sorted({r["conversation_id"] for _, _, r in removed
                             if r.get("conversation_id")} - kept_conversations)
     out = {"removed": [d.name for _, d, _ in removed], "freed_bytes": freed,
@@ -2081,6 +2173,8 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("--task", help="brief file whose Acceptance commands to run")
     v.add_argument("--run", help="run to attach the output to (and to find the brief)")
     v.add_argument("--timeout", type=int, default=1800, help="seconds per command")
+    v.add_argument("--use-current-brief", action="store_true",
+                   help="run the brief's commands although they changed since dispatch")
 
     rv = command("revert", cmd_revert)
     rv.add_argument("--run", required=True)

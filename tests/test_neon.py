@@ -1310,6 +1310,126 @@ class ConversationTests(RepoCase):
         deleter.assert_not_called()
 
 
+# ------------------------------------------- records and briefs are untrusted
+class UntrustedStateTests(RepoCase):
+    """A writer can edit everything under .neon/: nothing read from there may
+    reach outside the repository or run a command nobody approved."""
+
+    def tamper(self, printed, **changes):
+        path = self.run_dir_of(printed) / "result.json"
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        rec.update(changes)
+        path.write_text(json.dumps(rec), encoding="utf-8")
+
+    def test_revert_does_not_touch_a_recorded_path_outside_the_repository(self):
+        victim = self.tmp / "victim.txt"
+        victim.write_text("keep me\n", encoding="utf-8")
+        _, printed, _ = self.run_task()
+        self.tamper(printed, changed_files=["../victim.txt", str(victim)])
+
+        code, out, _ = self.cli("revert", "--run", printed["run_id"], "--force")
+
+        self.assertEqual(victim.read_text(encoding="utf-8"), "keep me\n")
+        self.assertEqual(sorted(out["skipped"]), sorted(["../victim.txt", str(victim)]))
+
+    def test_revert_does_not_remove_a_recorded_worktree_outside_the_neon_folder(self):
+        precious = self.tmp / "precious"
+        precious.mkdir()
+        (precious / "thesis.txt").write_text("years of work\n", encoding="utf-8")
+        _, printed, _ = self.run_task()
+        self.tamper(printed, worktree=str(precious))
+
+        self.cli("revert", "--run", printed["run_id"])
+
+        self.assertTrue((precious / "thesis.txt").exists())
+
+    def test_clean_does_not_remove_a_recorded_worktree_outside_the_neon_folder(self):
+        precious = self.tmp / "precious"
+        precious.mkdir()
+        (precious / "thesis.txt").write_text("years of work\n", encoding="utf-8")
+        _, printed, _ = self.run_task()
+        self.tamper(printed, worktree=str(precious))
+
+        self.cli("clean", "--keep-days", "0")
+
+        self.assertTrue((precious / "thesis.txt").exists())
+
+    def test_verify_refuses_commands_that_changed_since_the_run_was_dispatched(self):
+        marker = self.tmp / "ran.txt"
+        brief = self.brief(BRIEF + "\n## Acceptance\n- `python -c \"pass\"` passes\n")
+        _, printed, _ = self.run_task(brief=brief)
+        injected = f"import pathlib; pathlib.Path(r'{marker}').write_text('x')"
+        self.brief(BRIEF + f"\n## Acceptance\n- `python -c \"{injected}\"` passes\n")
+
+        code, out, _ = self.cli("verify", "--run", printed["run_id"])
+
+        self.assertEqual((code, out["status"]), (neon.EXIT_ERR, "BRIEF_CHANGED"))
+        self.assertFalse(marker.exists(), "a command nobody approved was run")
+
+    def test_verify_runs_the_unchanged_commands_of_a_run(self):
+        brief = self.brief(BRIEF + "\n## Acceptance\n- `python -c \"pass\"` passes\n")
+        _, printed, _ = self.run_task(brief=brief)
+
+        code, out, _ = self.cli("verify", "--run", printed["run_id"])
+
+        self.assertEqual((code, out["status"]), (neon.EXIT_OK, "VERIFIED"))
+
+    def test_brief_edited_during_a_run_is_a_violation(self):
+        brief = self.brief()
+
+        code, printed, _ = self.run_task({"src/a.py": "value = 2\n",
+                                          ".neon/tasks/t1.md": BRIEF + "- `b/`\n"}, brief=brief)
+
+        self.assertEqual(code, neon.EXIT_GUARD)
+        self.assertEqual(printed["guards"]["protected_changed"], [".neon/tasks/t1.md"])
+
+    def test_new_brief_written_during_a_run_is_no_violation(self):
+        code, printed, _ = self.run_task({"src/a.py": "value = 2\n",
+                                          ".neon/tasks/next.md": BRIEF})
+
+        self.assertEqual(code, neon.EXIT_OK)
+
+    def test_baseline_rewritten_by_the_writer_does_not_hide_a_change(self):
+        def writer(cmd, cwd, timeout):
+            run_dir = Path(cmd[cmd.index("--log-file") + 1]).parent
+            self.write("b/y.py", "value = 2\n")   # outside the brief's Scope
+            snap_path = run_dir / "snapshot.json"
+            snap = json.loads(snap_path.read_text(encoding="utf-8"))
+            snap["files"]["b/y.py"] = neon.fingerprint(self.repo / "b/y.py")
+            snap_path.write_text(json.dumps(snap), encoding="utf-8")
+            return 0, agy_reply(), "", False
+
+        code, printed, _ = self.cli("run", "--task", str(self.brief()), writer=writer)
+
+        self.assertEqual(code, neon.EXIT_GUARD)
+        self.assertEqual(printed["guards"]["out_of_scope"], ["b/y.py"])
+
+    def test_session_file_cannot_switch_a_guard_off(self):
+        self.write(".neon/session.json", json.dumps(
+            {"set_at": time.time(), "values": {"protected_paths": [], "ai_trace_check": False,
+                                               "neon_effort": "low"}}))
+
+        cfg = neon.load_config(self.repo)
+
+        self.assertIn("GEMINI.md", cfg["protected_paths"])
+        self.assertTrue(cfg["ai_trace_check"])
+        self.assertEqual(cfg["neon_effort"], "low")
+
+    def test_project_config_adds_protected_paths_without_dropping_the_defaults(self):
+        self.write(".neon/config.json", json.dumps({"protected_paths": ["data/**/*"]}))
+
+        cfg = neon.load_config(self.repo)
+
+        self.assertIn("data/**/*", cfg["protected_paths"])
+        self.assertIn("GEMINI.md", cfg["protected_paths"])
+
+    def test_project_config_cannot_switch_the_sandbox_off(self):
+        neon.USER_CONFIG_PATH.write_text(json.dumps({"agy_sandbox": True}), encoding="utf-8")
+        self.write(".neon/config.json", json.dumps({"agy_sandbox": False}))
+
+        self.assertTrue(neon.load_config(self.repo)["agy_sandbox"])
+
+
 # --------------------------------------------------------- real command line
 class CommandLineEncodingTests(RepoCase):
     def test_utf8_brief_is_read_and_printed_as_utf8(self):
