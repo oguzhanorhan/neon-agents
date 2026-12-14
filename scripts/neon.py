@@ -1111,7 +1111,11 @@ equations and tables. Prefer the primary source that derived a result, and read 
 relevant section, not only the abstract. For every equation, parameter value or claim you \
 rely on, give in the report: authors, year, title, DOI or arXiv URL, and the section, \
 equation or table number. Missing optional API keys are fine: continue without them and \
-mention it in the report. uv is already installed; never install software. Besides the \
+mention it in the report. uv is already installed; never install software. Your commands \
+run in a sandbox: curl and Invoke-WebRequest fail there with a certificate error, so \
+download with the skills' own scripts or with Python run through `uv run`, and only from \
+the hosts the brief or the skills name. When a download is refused (403), report the host \
+and the exact error, and do not try another host. Besides the \
 brief's Scope you may write the skills' own side files: downloads under .neon/lit/ and the \
 .licenses/ marker files at the workspace root (both are excluded from git).
 """
@@ -1244,6 +1248,50 @@ def cmd_config(a) -> int:
         write_text(target, json.dumps(stored, indent=2) + "\n")
     emit(load_config(root))
     return EXIT_OK
+
+
+DENY_RULE_RE = re.compile(r"command\((.+)\)\s*$")
+
+
+def command_parts(line: str) -> list[str]:
+    """Split a shell line at ; | & and newlines, but not inside quotes."""
+    parts, current, quote = [], [], ""
+    for char in line:
+        if quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif char in ";|&\n":
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(char)
+    parts.append("".join(current))
+    return parts
+
+
+def forbidden_commands(commands_run: list[dict], settings_file: Path) -> list[str]:
+    """The parts of the writer's commands that a deny rule names.
+
+    Measured on agy 1.5.30: a deny rule does not stop a command agy runs in its
+    sandbox (`git add` and `Remove-Item` both ran). The event stream says what
+    ran, so the rules are checked here, after the fact.
+    """
+    try:
+        deny = json.loads(read_text(settings_file)).get("permissions", {}).get("deny", [])
+    except (OSError, ValueError):
+        return []
+    rules = [m.group(1).lower().split() for r in deny if (m := DENY_RULE_RE.match(str(r)))]
+    hits: list[str] = []
+    for entry in commands_run:
+        for part in command_parts(str(entry.get("command") or "")):
+            words = part.strip().lstrip("({").split()
+            low = [w.lower() for w in words]
+            if any(rule and low[:len(rule)] == rule for rule in rules):
+                text = " ".join(words)
+                if text not in hits:
+                    hits.append(text)
+    return hits
 
 
 REFUSED_RE = re.compile(r"sandbox proxy refused \S+ \S+ (\S+)")
@@ -1691,6 +1739,11 @@ def cmd_run(a) -> int:
             else:
                 status = QUOTA_STATUS[writer]
         changes = collect_changes(work, run_dir, run_id, guard_scope, cfg, snap)
+        forbidden = forbidden_commands(stream.get("commands_run") or [],
+                                       run_dir / "agy-settings.json")
+        if forbidden:
+            changes["guards"]["forbidden_commands"] = forbidden[:50]
+            changes["guards"]["violation"] = True
         if code == EXIT_OK and changes["guards"]["violation"]:
             status, code = "GUARD_VIOLATION", EXIT_GUARD
         result.update(changes)

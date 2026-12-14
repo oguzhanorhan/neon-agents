@@ -34,6 +34,15 @@ run therefore gets two things from `neon.py`:
 - `read_url(<host>)` rules for the hosts in `lit_allow_hosts` (default: the
   Python package index, arXiv and OpenAlex).
 
+Inside the sandbox only some HTTP clients work: Python run through `uv run`
+(the skills' scripts) gets through to an allowed host, while curl and
+`Invoke-WebRequest` fail with a certificate error whether the host is allowed
+or not. The `--lit` prompt tells the writer so. Some servers also refuse
+Python's default client name with a 403 of their own (NIST's constants table
+does); a browser-like `User-Agent` header gets past that. `network_refused`
+tells the two apart: it names the host when the sandbox refused it and stays
+empty when the 403 came from the server.
+
 A paper on another host (a publisher's open-access PDF) needs that host added
 to `lit_allow_hosts` in the skill's `config.local.json`, as a plain host name.
 Only the skill's own config files can open a host: `.neon/config.json`, the
@@ -54,7 +63,8 @@ A literature run is far heavier than a code task: a two-question research
 brief took about 15 minutes and roughly 9 % of Neon's 5-hour quota at xhigh,
 against 2 to 3 % for a small code task. With agy's Sonnet at `low`, fetching
 one arXiv paper and answering two questions from it took under a minute and
-about 10 % of that writer's 5-hour quota. Keep research briefs to two or three
+about 10 % of that writer's 5-hour quota; Neon at `low` did the same task in
+76 seconds and gave the same equation numbers. Keep research briefs to two or three
 precise questions, run `$N quota --lit` first, and do not run two `--lit` tasks
 in parallel. `--lit` raises the 5-hour threshold a run needs
 (`neon_5h_min_remaining_lit`, default 15 %), and every result records what the

@@ -1321,6 +1321,53 @@ class ConversationTests(RepoCase):
         deleter.assert_not_called()
 
 
+# ------------------------------------------- commands the deny list names
+class ForbiddenCommandTests(RepoCase):
+    """Measured on agy 1.5.30: a deny rule does not stop a command that agy runs
+    in its sandbox. The event stream says what ran, so the dispatcher checks."""
+
+    def ran(self, *commands):
+        reply = agy_stream(*[command_step(c) for c in commands])
+        return self.cli("run", "--task", str(self.brief()),
+                        writer=lambda cmd, cwd, timeout: (0, reply, "", False))
+
+    def test_command_on_the_deny_list_that_ran_is_a_violation(self):
+        code, printed, _ = self.ran("git add src/a.py; git diff --cached --stat")
+
+        self.assertEqual((code, printed["status"]), (neon.EXIT_GUARD, "GUARD_VIOLATION"))
+        self.assertEqual(printed["guards"]["forbidden_commands"], ["git add src/a.py"])
+
+    def test_forbidden_command_is_found_behind_a_pipe_and_in_any_case(self):
+        _, printed, _ = self.ran("Get-ChildItem tmp | remove-item -Recurse",
+                                 "python -m unittest && RM -rf build")
+
+        self.assertEqual(printed["guards"]["forbidden_commands"],
+                         ["remove-item -Recurse", "RM -rf build"])
+
+    def test_read_only_git_and_look_alike_commands_are_no_violation(self):
+        code, printed, _ = self.ran("git status --short; git diff; git log -n 3",
+                                    "python -m unittest discover -s tests",
+                                    "echo rm; python scripts/rmdirs.py; git addendum")
+
+        self.assertEqual(code, neon.EXIT_OK)
+        self.assertNotIn("forbidden_commands", printed["guards"])
+
+    def test_separator_inside_quotes_does_not_start_a_command(self):
+        code, printed, _ = self.ran('python -c "import os; rm = 1; print(rm)"',
+                                    "echo 'a | del b'")
+
+        self.assertEqual(code, neon.EXIT_OK)
+        self.assertNotIn("forbidden_commands", printed["guards"])
+
+    def test_project_deny_rule_counts_too(self):
+        self.write(".neon/agy-settings.json",
+                   json.dumps({"permissions": {"deny": ["command(make deploy)"]}}))
+
+        _, printed, _ = self.ran("make deploy --prod")
+
+        self.assertEqual(printed["guards"]["forbidden_commands"], ["make deploy --prod"])
+
+
 # ------------------------------------------------------------ literature runs
 class LitRunTests(RepoCase):
     """agy runs the writer's commands where they cannot write outside the
@@ -1426,6 +1473,21 @@ class LitRunTests(RepoCase):
         _, printed = self.settings_of(log_line=line * 2)
 
         self.assertEqual(printed["network_refused"], ["pypi.org"])
+
+    def test_literature_prompt_says_which_download_clients_work(self):
+        # Measured: curl and Invoke-WebRequest fail in agy's sandbox with a
+        # certificate error, Python run through uv gets through.
+        seen = {}
+
+        def writer(cmd, cwd, timeout):
+            seen["prompt"] = cmd[cmd.index("-p") + 1]
+            return 0, agy_reply(), "", False
+
+        with mock.patch.dict(os.environ), mock.patch.object(neon, "find_uv", return_value="uv"):
+            self.cli("run", "--task", str(self.brief()), "--lit", writer=writer)
+
+        self.assertIn("Invoke-WebRequest", seen["prompt"])
+        self.assertIn("uv run", seen["prompt"])
 
     def test_ordinary_run_leaves_uv_alone(self):
         _, _, seen = self.lit_run()
