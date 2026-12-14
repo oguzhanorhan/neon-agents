@@ -1,0 +1,9 @@
+{
+  "neon_effort": "xhigh",
+  "sonnet_effort": "xhigh",
+  "neon_model_prefix": "gemini-4-neon-",
+  "neon_5h_min_remaining": 0.05,
+  "neon_weekly_min_remaining": 0.02,
+  "timeout_seconds": 3600,
+  "max_concurrent_neon": 2
+}

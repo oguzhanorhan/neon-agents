@@ -1,0 +1,32 @@
+{
+  "permissions": {
+    "deny": [
+      "command(rm)",
+      "command(rmdir)",
+      "command(shred)",
+      "command(unlink)",
+      "command(git commit)",
+      "command(git push)",
+      "command(git add)",
+      "command(git reset)",
+      "command(git checkout)",
+      "command(git switch)",
+      "command(git restore)",
+      "command(git stash)",
+      "command(git rebase)",
+      "command(git merge)",
+      "command(git cherry-pick)",
+      "command(git tag)",
+      "command(git clean)",
+      "command(git am)",
+      "command(pip install)",
+      "command(pip uninstall)",
+      "command(uv pip)",
+      "command(uv add)",
+      "command(uv remove)",
+      "command(conda install)",
+      "command(conda remove)",
+      "command(sudo)"
+    ]
+  }
+}
