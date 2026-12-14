@@ -218,7 +218,9 @@ Settings are layered, later wins: built-in defaults, `config.json` (shipped),
 values are refused with exit code 78. A layer can add to `protected_paths` and
 `watch_paths` but not shorten them, can switch `agy_sandbox` on but not off,
 and the session layer only carries efforts, thresholds, the timeout and the
-concurrency limit.
+concurrency limit. Network access is never granted from inside the project:
+`lit_allow_hosts` there is ignored, and so are `read_url` and `execute_url`
+rules in `.neon/agy-settings.json`.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -244,7 +246,7 @@ concurrency limit.
 | `watch_paths` | `[]` | folders outside the repository to compare before and after a run |
 | `watch_max_files` | `5000` | cap per watched folder |
 | `lit_own_uv_cache` | `true` | a `--lit` run gives uv a cache in its run folder and removes it afterwards (agy's sandbox cannot write to uv's own cache); `false` leaves uv alone |
-| `lit_allow_hosts` | `pypi.org`, `files.pythonhosted.org`, `arxiv.org`, `export.arxiv.org`, `api.openalex.org` | hosts a `--lit` run may read through agy's sandbox proxy |
+| `lit_allow_hosts` | `pypi.org`, `files.pythonhosted.org`, `arxiv.org`, `export.arxiv.org`, `api.openalex.org` | hosts a `--lit` run may read through agy's sandbox proxy; plain host names, set only in the skill's `config.json` or `config.local.json` |
 
 A project can replace the report schema with `.neon/report-schema.json`.
 

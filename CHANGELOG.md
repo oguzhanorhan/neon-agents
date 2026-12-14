@@ -25,7 +25,9 @@
 - MIT license file.
 - `--lit` works inside agy's sandbox: uv gets a cache in the run folder and
   the run may read the package index, arXiv and OpenAlex (`lit_allow_hosts`).
-  Hosts the sandbox proxy refused are listed as `network_refused`.
+  Hosts the sandbox proxy refused are listed as `network_refused`. Hosts can
+  be opened only from the skill's own config files, as plain host names;
+  network rules in a project's `.neon/` files are ignored.
 - Hardening against a writer that edits `.neon/`: paths and worktrees read
   from run records may not leave the repository (also not through a symlink
   or junction) or enter `.git`, `apply` copies only files the worktree really

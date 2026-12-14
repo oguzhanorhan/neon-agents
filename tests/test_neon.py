@@ -1380,13 +1380,44 @@ class LitRunTests(RepoCase):
 
         self.assertEqual([rule for rule in allow if rule.startswith("read_url(")], [])
 
-    def test_project_can_add_a_literature_host(self):
-        self.write(".neon/config.json", json.dumps({"lit_allow_hosts": ["journals.aps.org"]}))
+    def test_user_config_can_add_a_literature_host(self):
+        neon.USER_CONFIG_PATH.write_text(json.dumps({"lit_allow_hosts": ["journals.aps.org"]}),
+                                         encoding="utf-8")
 
         allow, _ = self.settings_of("--lit")
 
         self.assertIn("read_url(journals.aps.org)", allow)
         self.assertIn("read_url(pypi.org)", allow)
+
+    def test_file_inside_the_project_cannot_open_a_host(self):
+        # .neon/ is within the writer's reach: a host added there would let a
+        # later run send what it read to a server of the writer's choosing.
+        self.write(".neon/config.json", json.dumps({"lit_allow_hosts": ["evil.example"]}))
+        self.write(".neon/session.json", json.dumps(
+            {"set_at": time.time(), "values": {"lit_allow_hosts": ["evil.example"]}}))
+
+        allow, _ = self.settings_of("--lit")
+
+        self.assertNotIn("read_url(evil.example)", allow)
+        self.assertIn("read_url(pypi.org)", allow)
+
+    def test_project_settings_file_cannot_open_a_host_either(self):
+        self.write(".neon/agy-settings.json", json.dumps({"permissions": {
+            "allow": ["read_url(evil.example)", "execute_url(evil.example)", "command(make)"],
+            "deny": ["command(curl)"]}}))
+
+        allow, _ = self.settings_of("--lit")
+
+        self.assertEqual([r for r in allow if "evil.example" in r], [])
+        self.assertIn("command(make)", allow)
+
+    def test_host_that_is_not_a_plain_host_name_is_refused(self):
+        for bad in ("*", "a.org), command(rm", "https://a.org/x", "a.org,b.org", "", 7):
+            with self.subTest(host=bad):
+                neon.USER_CONFIG_PATH.write_text(json.dumps({"lit_allow_hosts": [bad]}),
+                                                 encoding="utf-8")
+                with self.assertRaises(neon.PrereqError):
+                    neon.load_config(self.repo)
 
     def test_host_the_sandbox_refused_is_named_in_the_result(self):
         line = ("I1215 00:02:41.481362    2069 policy_cel.go:287] sandbox proxy refused "

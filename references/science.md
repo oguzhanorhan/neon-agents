@@ -35,7 +35,10 @@ run therefore gets two things from `neon.py`:
   Python package index, arXiv and OpenAlex).
 
 A paper on another host (a publisher's open-access PDF) needs that host added
-to `lit_allow_hosts` in `.neon/config.json`. The result lists the hosts the
+to `lit_allow_hosts` in the skill's `config.local.json`, as a plain host name.
+Only the skill's own config files can open a host: `.neon/config.json`, the
+session file and `read_url` rules in `.neon/agy-settings.json` are ignored for
+this, because a writer can reach them. The result lists the hosts the
 proxy refused as `network_refused`: read it when a literature run comes back
 without its papers.
 

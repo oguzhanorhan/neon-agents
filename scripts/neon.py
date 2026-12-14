@@ -128,6 +128,11 @@ OUTPUT_FORMATS = ("stream-json", "json")
 # short-lived session layer may set: a file inside the project (which a writer
 # can reach) must not be able to switch a guard off.
 ADDITIVE_KEYS = ("protected_paths", "watch_paths", "lit_allow_hosts")
+# Keys only the skill's own config files may set, never a file inside the
+# project: a host opened there would let a later run send what it read to a
+# server of the writer's choosing.
+USER_ONLY_KEYS = ("lit_allow_hosts",)
+HOST_RE = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
 SESSION_KEYS = ("neon_effort", "sonnet_effort", "agy_sonnet_effort", "neon_5h_min_remaining",
                 "neon_weekly_min_remaining", "neon_5h_min_remaining_lit", "timeout_seconds",
                 "max_concurrent_neon")
@@ -247,6 +252,14 @@ def validate_config(cfg: dict) -> None:
     for key in ("protected_paths", "watch_paths"):
         if not isinstance(cfg.get(key), list):
             problems.append(f"{key} must be a list of paths")
+    hosts = cfg.get("lit_allow_hosts")
+    if not isinstance(hosts, list):
+        problems.append("lit_allow_hosts must be a list of host names")
+    else:
+        for host in hosts:
+            if not isinstance(host, str) or not HOST_RE.fullmatch(host):
+                problems.append(f"lit_allow_hosts: {host!r} is not a plain host name "
+                                "(lower case, no scheme, path, wildcard or port)")
     if cfg.get("agy_output_format") not in OUTPUT_FORMATS:
         problems.append(f"agy_output_format must be one of {', '.join(OUTPUT_FORMATS)} "
                         f"(got {cfg.get('agy_output_format')!r})")
@@ -270,7 +283,8 @@ def load_config(root: Path | None = None) -> dict:
     _merge_layer(cfg, _config_layer(CONFIG_PATH))
     _merge_layer(cfg, _config_layer(USER_CONFIG_PATH))
     if root is not None:
-        _merge_layer(cfg, _config_layer(neon_dir(root) / "config.json"))
+        project = _config_layer(neon_dir(root) / "config.json")
+        _merge_layer(cfg, {k: v for k, v in project.items() if k not in USER_ONLY_KEYS})
         session = _config_layer(neon_dir(root) / "session.json")
         try:
             age = time.time() - float(session.get("set_at") or 0)
@@ -1255,6 +1269,8 @@ def merged_settings(root: Path, run_dir: Path, read_hosts=()) -> Path:
         extra = json.loads(read_text(proj))
         for key in ("deny", "allow"):
             add = extra.get("permissions", {}).get(key, [])
+            if key == "allow":   # network rules never come from inside the project
+                add = [r for r in add if str(r).startswith("command(")]
             if add:
                 base.setdefault("permissions", {}).setdefault(key, [])
                 base["permissions"][key] += [r for r in add if r not in base["permissions"][key]]
