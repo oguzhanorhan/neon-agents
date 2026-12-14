@@ -107,7 +107,7 @@ Two layers. The first is a **deny list** of deletions, git write commands and
 package installs by command name (`agy-settings.json`; add project rules in
 `.neon/agy-settings.json`). agy does not enforce it for the commands it runs
 in its sandbox: measured on agy 1.5.30, `git add` and `Remove-Item` both ran
-with the rules loaded. The dispatcher checks the list itself after the run,
+with the rules loaded, and one `git add` did stage a file. The dispatcher checks the list itself after the run,
 against the commands agy's event stream recorded, and a match is a violation
 (`forbidden_commands`). The second layer is what you rely on: **guards that
 compare the repository before and after every run**, whoever the writer was.

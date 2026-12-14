@@ -10,6 +10,7 @@
       "command(erase)",
       "command(rd)",
       "command(Remove-Item)",
+      "command(ri)",
       "command(git commit)",
       "command(git push)",
       "command(git pull)",

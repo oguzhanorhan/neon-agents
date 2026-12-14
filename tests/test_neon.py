@@ -1359,6 +1359,52 @@ class ForbiddenCommandTests(RepoCase):
         self.assertEqual(code, neon.EXIT_OK)
         self.assertNotIn("forbidden_commands", printed["guards"])
 
+    def test_rules_do_not_come_from_the_run_folder_copy(self):
+        # The run folder is within the writer's reach: emptying the copy of the
+        # settings there must not switch the check off.
+        reply = agy_stream(command_step("git add src/a.py"))
+
+        def writer(cmd, cwd, timeout):
+            Path(cmd[cmd.index("--settings") + 1]).write_text("{}", encoding="utf-8")
+            return 0, reply, "", False
+
+        code, printed, _ = self.cli("run", "--task", str(self.brief()), writer=writer)
+
+        self.assertEqual(code, neon.EXIT_GUARD)
+        self.assertEqual(printed["guards"]["forbidden_commands"], ["git add src/a.py"])
+
+    def test_program_given_by_path_or_in_quotes_is_recognised(self):
+        _, printed, _ = self.ran('& "C:\\Program Files\\Git\\cmd\\git.exe" add src/a.py',
+                                 "/usr/bin/rm -rf build")
+
+        self.assertEqual(len(printed["guards"]["forbidden_commands"]), 2)
+
+    def test_git_options_before_the_subcommand_do_not_hide_it(self):
+        _, printed, _ = self.ran("git --no-pager add src/a.py",
+                                 "git --no-pager diff --stat")
+
+        self.assertEqual(printed["guards"]["forbidden_commands"],
+                         ["git --no-pager add src/a.py"])
+
+    def test_command_substitution_is_looked_into(self):
+        _, printed, _ = self.ran("echo $(git add src/a.py)")
+
+        self.assertIn("forbidden_commands", printed["guards"])
+
+    def test_forbidden_command_handed_to_another_shell_is_found(self):
+        _, printed, _ = self.ran('cmd /c "del src\\a.py"',
+                                 'powershell -NoProfile -Command "Remove-Item src/a.py"',
+                                 "bash -c 'cd src && rm a.py'")
+
+        self.assertEqual(len(printed["guards"]["forbidden_commands"]), 3)
+
+    def test_harmless_command_handed_to_another_shell_is_no_violation(self):
+        code, printed, _ = self.ran('powershell -NoProfile -Command "Get-ChildItem src"',
+                                    "bash -c 'python -m unittest discover -s tests'")
+
+        self.assertEqual(code, neon.EXIT_OK)
+        self.assertNotIn("forbidden_commands", printed["guards"])
+
     def test_project_deny_rule_counts_too(self):
         self.write(".neon/agy-settings.json",
                    json.dumps({"permissions": {"deny": ["command(make deploy)"]}}))

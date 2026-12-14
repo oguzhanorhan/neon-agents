@@ -45,6 +45,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1251,17 +1252,25 @@ def cmd_config(a) -> int:
 
 
 DENY_RULE_RE = re.compile(r"command\((.+)\)\s*$")
+# Programs that run the text they are handed: a deny rule anywhere in it counts.
+SHELL_WRAPPERS = frozenset({"cmd", "powershell", "pwsh", "bash", "sh", "zsh", "wsl",
+                            "iex", "invoke-expression"})
+PROGRAM_SUFFIXES = (".exe", ".cmd", ".bat", ".com")
 
 
 def command_parts(line: str) -> list[str]:
-    """Split a shell line at ; | & and newlines, but not inside quotes."""
+    """Split a shell line into its commands, but not inside quotes.
+
+    Separators are ; | & and newlines, and the brackets of a subshell, a
+    script block and a command substitution, so `$(git add x)` is a part too.
+    """
     parts, current, quote = [], [], ""
     for char in line:
         if quote:
             quote = "" if char == quote else quote
         elif char in "'\"":
             quote = char
-        elif char in ";|&\n":
+        elif char in ";|&\n(){}`":
             parts.append("".join(current))
             current = []
             continue
@@ -1270,25 +1279,57 @@ def command_parts(line: str) -> list[str]:
     return parts
 
 
-def forbidden_commands(commands_run: list[dict], settings_file: Path) -> list[str]:
+def program_name(word: str) -> str:
+    """`"C:\\Git\\cmd\\git.exe"` and `/usr/bin/git` are both `git`."""
+    name = word.strip("'\"").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in PROGRAM_SUFFIXES:
+        if name.endswith(suffix):
+            return name[:-len(suffix)]
+    return name
+
+
+def names_denied_command(part: str, rules: list[list[str]]) -> bool:
+    """Does this one command start with what a deny rule names?"""
+    text = part.strip().lstrip("$. \t")
+    try:
+        words = shlex.split(text, posix=False)
+    except ValueError:          # an unbalanced quote: fall back to plain words
+        words = text.split()
+    if not words:
+        return False
+    tokens = [program_name(words[0])] + [w.strip("'\"").lower() for w in words[1:]]
+    variants = [tokens]
+    if tokens[0] == "git":      # `git --no-pager add` is still `git add`
+        rest = tokens[1:]
+        while rest and rest[0].startswith("-"):
+            rest = rest[1:]
+        variants.append(["git", *rest])
+    if any(v[:len(rule)] == rule for v in variants for rule in rules):
+        return True
+    if tokens[0] in SHELL_WRAPPERS:
+        inner = [program_name(w) for w in re.split(r"[\s;|&(){}'\"`]+", text) if w][1:]
+        return any(inner[i:i + len(rule)] == rule
+                   for rule in rules for i in range(len(inner)))
+    return False
+
+
+def forbidden_commands(commands_run: list[dict], deny: list[str]) -> list[str]:
     """The parts of the writer's commands that a deny rule names.
 
     Measured on agy 1.5.30: a deny rule does not stop a command agy runs in its
     sandbox (`git add` and `Remove-Item` both ran). The event stream says what
-    ran, so the rules are checked here, after the fact.
+    ran, so the rules are checked here, after the fact. ``deny`` is the list the
+    dispatcher built before the run: the copy in the run folder is within the
+    writer's reach. This reads command names, it is not a shell: an alias, a
+    script or an encoded command that does the same thing is not matched.
     """
-    try:
-        deny = json.loads(read_text(settings_file)).get("permissions", {}).get("deny", [])
-    except (OSError, ValueError):
-        return []
-    rules = [m.group(1).lower().split() for r in deny if (m := DENY_RULE_RE.match(str(r)))]
+    rules = [words for r in deny if (m := DENY_RULE_RE.match(str(r)))
+             and (words := m.group(1).lower().split())]
     hits: list[str] = []
     for entry in commands_run:
         for part in command_parts(str(entry.get("command") or "")):
-            words = part.strip().lstrip("({").split()
-            low = [w.lower() for w in words]
-            if any(rule and low[:len(rule)] == rule for rule in rules):
-                text = " ".join(words)
+            if names_denied_command(part, rules):
+                text = " ".join(part.split())
                 if text not in hits:
                     hits.append(text)
     return hits
@@ -1306,7 +1347,8 @@ def network_refused(log_file: Path) -> list[str]:
     return sorted(set(REFUSED_RE.findall(text)))
 
 
-def merged_settings(root: Path, run_dir: Path, read_hosts=()) -> Path:
+def merged_settings(root: Path, run_dir: Path, read_hosts=()) -> tuple[Path, list[str]]:
+    """Write the run's agy settings; return the file and its deny rules."""
     base = json.loads(read_text(BASE_SETTINGS))
     for host in read_hosts:
         allow = base.setdefault("permissions", {}).setdefault("allow", [])
@@ -1324,7 +1366,7 @@ def merged_settings(root: Path, run_dir: Path, read_hosts=()) -> Path:
                 base["permissions"][key] += [r for r in add if r not in base["permissions"][key]]
     out = run_dir / "agy-settings.json"
     write_text(out, json.dumps(base, indent=2))
-    return out
+    return out, [str(r) for r in base.get("permissions", {}).get("deny", [])]
 
 
 def agy_error_signal(data: dict | None, stderr: str) -> str:
@@ -1660,9 +1702,10 @@ def cmd_run(a) -> int:
         # command, read-only ones included, and a headless run cannot answer: the
         # round would end empty. A planning round is kept read-only by its prompt
         # and by the guards, which then flag any change at all.
+        settings_file, deny_rules = merged_settings(
+            root, run_dir, cfg.get("lit_allow_hosts") or [] if a.lit else [])
         cmd = [agy, "-p", inline, "--model", model, "--mode", "auto",
-               "--settings", str(merged_settings(
-                   root, run_dir, cfg.get("lit_allow_hosts") or [] if a.lit else [])),
+               "--settings", str(settings_file),
                "--output-format", fmt, "--log-file", str(log_file),
                "--print-timeout", f"{timeout}s"]
         if structured:
@@ -1739,8 +1782,7 @@ def cmd_run(a) -> int:
             else:
                 status = QUOTA_STATUS[writer]
         changes = collect_changes(work, run_dir, run_id, guard_scope, cfg, snap)
-        forbidden = forbidden_commands(stream.get("commands_run") or [],
-                                       run_dir / "agy-settings.json")
+        forbidden = forbidden_commands(stream.get("commands_run") or [], deny_rules)
         if forbidden:
             changes["guards"]["forbidden_commands"] = forbidden[:50]
             changes["guards"]["violation"] = True
