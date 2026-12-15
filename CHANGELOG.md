@@ -49,6 +49,11 @@
   `.neon/config.json` (a protected file; the session layer cannot add any),
   they are named in the writer's prompt and watched as one digest per folder
   four levels down, and a missing folder stops the run (exit 78).
+- `run --writer carbon`: Gemini 4 Carbon as a writer, at `low`, `medium` or
+  `high` (`gemini-4-carbon-<effort>`; `carbon_effort`, default `high`,
+  `carbon_model_prefix`, `config --carbon-effort`). agy counts it in Neon's
+  Gemini quota, so it is no fallback: its exit 75 (`CARBON_QUOTA`) points to
+  agy's Sonnet, and `xhigh` is refused with a pointer to Neon.
 - `run --worktree` no longer fails with `git stash create:` (exit 1) in a
   project that tracks `GEMINI.md`: the worktree's index is refreshed after the
   rules file is copied in.

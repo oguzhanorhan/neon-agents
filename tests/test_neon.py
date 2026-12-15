@@ -351,6 +351,15 @@ class QuotaJudgeTests(unittest.TestCase):
         self.assertFalse(verdict["ok"])
         self.assertEqual(verdict["five_hour"]["remaining"], 0.01)
 
+    def test_carbon_shares_the_gemini_buckets_with_neon(self):
+        # agy counts Neon and Carbon in one quota group: Carbon is another
+        # writer, not a way round an exhausted Neon quota.
+        carbon = neon.judge_quota(self.BUCKETS, neon.DEFAULT_CONFIG, "carbon")
+        gemini = neon.judge_quota(self.BUCKETS, neon.DEFAULT_CONFIG, "neon")
+
+        self.assertEqual((carbon["five_hour"], carbon["weekly"]),
+                         (gemini["five_hour"], gemini["weekly"]))
+
 
 # ------------------------------------------------------------ change guards
 class CollectTests(RepoCase):
@@ -700,6 +709,46 @@ class RunCommandTests(RepoCase):
         self.assertEqual((code, printed["status"]), (neon.EXIT_QUOTA, "SONNET_QUOTA"))
         runner.assert_not_called()
 
+    def test_carbon_writer_runs_gemini_4_carbon_at_high_by_default(self):
+        _, printed, runner = self.run_task(extra=("--writer", "carbon"))
+
+        self.assertEqual(self.agy_arg(runner, "--model"), "gemini-4-carbon-high")
+        self.assertEqual(self.result_of(printed)["writer"], "carbon")
+        self.assertTrue(printed["run_id"].endswith("-carbon"), printed["run_id"])
+
+    def test_carbon_writer_offers_low_medium_and_high(self):
+        for effort in ("low", "medium", "high"):
+            with self.subTest(effort=effort):
+                _, _, runner = self.cli("run", "--task", str(self.brief()), "--writer", "carbon",
+                                        "--effort", effort, writer=self.editing({}))
+
+                self.assertEqual(self.agy_arg(runner, "--model"), f"gemini-4-carbon-{effort}")
+
+    def test_carbon_writer_refuses_xhigh_and_points_to_neon(self):
+        code, printed, runner = self.cli("run", "--task", str(self.brief()),
+                                         "--writer", "carbon", "--effort", "xhigh")
+
+        self.assertEqual(code, neon.EXIT_ERR)
+        self.assertIn("--writer neon", printed["error"])
+        runner.assert_not_called()
+
+    def test_resume_keeps_the_carbon_writer_and_its_effort(self):
+        self.run_task(extra=("--writer", "carbon", "--effort", "low"))
+
+        _, printed, runner = self.cli("run", "--resume", CONV, "--message", "fix it",
+                                      writer=self.editing({"src/a.py": "value = 3\n"}))
+
+        self.assertEqual(self.agy_arg(runner, "--model"), "gemini-4-carbon-low")
+        self.assertEqual(self.result_of(printed)["writer"], "carbon")
+
+    def test_exhausted_carbon_quota_points_to_agys_sonnet_not_to_neon(self):
+        code, printed, runner = self.cli("run", "--task", str(self.brief()),
+                                         "--writer", "carbon", quota=QUOTA_OUT)
+
+        self.assertEqual((code, printed["status"]), (neon.EXIT_QUOTA, "CARBON_QUOTA"))
+        self.assertIn("--writer sonnet", printed["next"])
+        runner.assert_not_called()
+
     def test_busy_run_is_refused_without_leaving_an_active_record(self):
         for name in ("one", "two"):
             neon.register_active(self.repo, name, "neon", ["a/"], os.getpid())
@@ -798,6 +847,20 @@ class ConfigTests(RepoCase):
         self.cli("config", "--scope", "session", "--neon-effort", "low")
 
         self.assertEqual(neon.load_config(self.repo)["neon_effort"], "low")
+
+    def test_carbon_effort_is_a_setting_of_its_own(self):
+        self.assertEqual(neon.load_config(self.repo)["carbon_effort"], "high")
+
+        self.cli("config", "--scope", "session", "--carbon-effort", "medium")
+
+        cfg = neon.load_config(self.repo)
+        self.assertEqual((cfg["carbon_effort"], cfg["neon_effort"]), ("medium", "xhigh"))
+
+    def test_carbon_effort_carbon_does_not_offer_is_refused(self):
+        self.write(".neon/config.json", json.dumps({"carbon_effort": "xhigh"}))
+
+        with self.assertRaises(neon.PrereqError):
+            neon.load_config(self.repo)
 
     def test_session_setting_expires(self):
         self.cli("config", "--scope", "session", "--neon-effort", "low")

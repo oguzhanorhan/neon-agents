@@ -1,6 +1,6 @@
 ---
 name: neon-agents
-description: Use when Claude should orchestrate and review while Gemini 4 Neon writes the code through the Antigravity CLI (agy), when the user mentions neon agents, "neon yazsın", delegating implementation to Neon or agy, or wants literature-backed computational physics code via the agy science skills; also when Neon's 5-hour or weekly quota is exhausted and its tasks must move to a Sonnet 5.5 fallback writer (agy's Sonnet or a Claude Code subagent), or when the user changes the Neon or Sonnet effort (low, medium, high, xhigh).
+description: Use when Claude should orchestrate and review while Gemini 4 Neon (or Gemini 4 Carbon) writes the code through the Antigravity CLI (agy), when the user mentions neon agents, "neon yazsın", delegating implementation to Neon, Carbon or agy, or wants literature-backed computational physics code via the agy science skills; also when Neon's 5-hour or weekly quota is exhausted and its tasks must move to a Sonnet 5.5 fallback writer (agy's Sonnet or a Claude Code subagent), or when the user changes the Neon, Carbon or Sonnet effort (low, medium, high, xhigh).
 ---
 
 # Neon agents: Claude orchestrates, Neon writes
@@ -11,6 +11,7 @@ description: Use when Claude should orchestrate and review while Gemini 4 Neon w
 |---|---|---|
 | **Claude** (this session) | plans, writes briefs, dispatches, reviews diffs, re-runs tests, vets sources, owns git | writes the production code itself |
 | **Neon** (`gemini-4-neon-<effort>` via `agy`) | writes code and tests for one brief, can use the agy science skills | git writes, deletions, edits outside the brief's Scope |
+| **Carbon** (`gemini-4-carbon-<effort>` via `agy`) | the same job when the user asks for it (`run --writer carbon`), with the same guards and science skills; efforts up to `high`. It draws on Neon's Gemini quota, so it is no fallback | anything Neon may not do |
 | **agy Sonnet** (`claude-sonnet-5-5-<effort>` via `agy`) | first fallback: the same job, same guards and science skills, on agy's separate Claude quota | anything Neon may not do |
 | **Sonnet 5.5** (Claude Code subagent) | second fallback, on the user's Claude plan | anything Neon may not do |
 
@@ -20,17 +21,17 @@ All writers follow the project's `GEMINI.md`, the single rules file for writers.
 
 ## Effort
 
-Defaults: `neon_effort: xhigh`, `sonnet_effort: xhigh` (Claude Code subagent), `agy_sonnet_effort: high`.
+Defaults: `neon_effort: xhigh`, `carbon_effort: high`, `sonnet_effort: xhigh` (Claude Code subagent), `agy_sonnet_effort: high`.
 
 | User says | Do |
 |---|---|
 | `effort=high` (both) | this session: `run --effort high`, and `effort: "high"` on the Sonnet Agent |
-| `neon=medium` or `sonnet=high` | override only that writer |
+| `neon=medium`, `carbon=low` or `sonnet=high` | override only that writer (`--carbon-effort` for Carbon) |
 | "for this session" | `$N config --scope session --neon-effort high` (expires after 12 hours) |
 | "for this project" | `$N config --scope project --neon-effort high` (`.neon/config.json`) |
 | "make it permanent" | `$N config --neon-effort high --sonnet-effort high` (`config.local.json` in the skill folder) |
 
-Neon and the Claude Code subagent take `low`, `medium`, `high`, `xhigh`; agy's Sonnet stops at `high`. Keep `xhigh` for new physics and subtle numerics. Lower it for mechanical work (renames, boilerplate, test scaffolding, doc edits) and when the weekly quota is short: every result records `quota_used`, so compare before choosing. In agy the effort is part of the model name (`gemini-4-neon-xhigh`); passing `--effort` next to it is an error. The model prefixes come from the config (`neon_model_prefix`, `agy_sonnet_model_prefix`), so a renamed model needs no code change; `agy models` lists the current names.
+Neon and the Claude Code subagent take `low`, `medium`, `high`, `xhigh`; Carbon and agy's Sonnet stop at `high`. Keep `xhigh` for new physics and subtle numerics. Lower it for mechanical work (renames, boilerplate, test scaffolding, doc edits) and when the weekly quota is short: every result records `quota_used`, so compare before choosing. In agy the effort is part of the model name (`gemini-4-neon-xhigh`); passing `--effort` next to it is an error. The model prefixes come from the config (`neon_model_prefix`, `carbon_model_prefix`, `agy_sonnet_model_prefix`), so a renamed model needs no code change; `agy models` lists the current names.
 
 ## Quick reference
 
@@ -39,8 +40,8 @@ Neon and the Claude Code subagent take `low`, `medium`, `high`, `xhigh`; agy's S
 | Command | Purpose |
 |---|---|
 | `$N init` | create `.neon/{tasks,runs,lit/papers}` and add local-only git excludes (`GEMINI.md`, `.neon/`, `.licenses/`) |
-| `$N quota [--writer sonnet] [--lit]` | 5-hour and weekly remaining for that writer; exit 75 means it must not be used |
-| `$N run --task .neon/tasks/T.md [--effort E] [--lit] [--writer sonnet]` | dispatch a brief to Neon (or agy's Sonnet) |
+| `$N quota [--writer carbon\|sonnet] [--lit]` | 5-hour and weekly remaining for that writer; exit 75 means it must not be used |
+| `$N run --task .neon/tasks/T.md [--effort E] [--lit] [--writer carbon\|sonnet]` | dispatch a brief to Neon (or Carbon, or agy's Sonnet) |
 | `$N run --resume <conversation_id> --message-file F` | review round in the same conversation; scope, writer, model and worktree come from that conversation's last run |
 | `$N run --task T.md --plan` | read-only planning round: the writer reads the code and replies with its understanding, the files it would touch, its approach and its questions. Any change is a violation. Follow with `run --resume <id> --message "Proceed."` |
 | `$N run --task T.md --worktree` | the writer works in its own git worktree (`.neon/worktrees/<run_id>`), started from the last commit; the working tree stays untouched until `apply` |
@@ -62,7 +63,7 @@ Other `run` flags: `--timeout <s>`, `--sandbox` (agy's sandbox), `--task-scope-f
 | Exit | Status | Next step |
 |---|---|---|
 | 0 | OK | review |
-| 75 | NEON_QUOTA / SONNET_QUOTA | go to the Fallback section. A mid-run quota error counts only when `agy usage` confirms it |
+| 75 | NEON_QUOTA / CARBON_QUOTA / SONNET_QUOTA | go to the Fallback section (for Carbon too: it shares Neon's quota). A mid-run quota error counts only when `agy usage` confirms it |
 | 76 | EMPTY | agy reported success with an empty reply, which usually means a command was denied in headless mode: read `denied_tools` and `stderr.log`, then resume and tell the writer to finish without that command |
 | 77 | GUARD_VIOLATION | read `guards` (below). A git-state guard: stop all dispatch and tell the user. Out-of-scope, deleted or protected files: `revert` them, or widen the Scope if the edit was right. `forbidden_commands`: read what the command did before you accept anything from that run |
 | 78 | PREREQ | read `error`: missing `GEMINI.md`, `agy` or `uv` (for `--lit`); a repository with no commit or with merge conflicts; an invalid config value; or no Scope (the brief has no `## Scope` bullets, or a resumed conversation has no recorded scope). `--no-scope` turns the scope guard off and needs the user's consent |
@@ -133,6 +134,7 @@ For new physics, run a research brief with `--lit` first, vet the sources, then 
 | `--model gemini-4-neon-high --effort xhigh` | "invalid model selection" | effort goes in the model name only |
 | `agy -p --mode plan` for a planning round | plan mode asks for a review before every shell command, read-only ones too; headless that is a denial and an empty reply | `run --plan` uses `--mode auto` and flags any change through the guards |
 | Sonnet xhigh through agy | agy's Sonnet stops at `high`; `run --writer sonnet --effort xhigh` is refused | use the Claude Code subagent for `xhigh` |
+| Carbon as a way round Neon's quota | agy counts Neon and Carbon in one Gemini quota: Carbon is refused too (75) | fall back to agy's Sonnet; `--writer carbon --effort xhigh` is refused, use Neon for `xhigh` |
 | Running `agy` by hand in the repo | output files land in the working tree, no guards | always go through `neon.py`, which writes to `.neon/runs/` |
 | Trusting rc 0 | agy exits 0 even when tools were denied | read `status` in `result.json` |
 | Overlapping Scopes in parallel | diffs get mixed and attribution is lost | disjoint Scopes, or `--worktree`; `neon.py` flags `attributed_to_other_runs` |

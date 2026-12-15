@@ -66,22 +66,35 @@ EXIT_QUOTA, EXIT_EMPTY, EXIT_GUARD = 75, 76, 77
 EXIT_PREREQ, EXIT_BUSY, EXIT_TIMEOUT = 78, 79, 124
 
 NEON_EFFORTS = ("low", "medium", "high", "xhigh")
+CARBON_EFFORTS = ("low", "medium", "high")           # agy offers Carbon up to high
 AGY_SONNET_EFFORTS = ("low", "medium", "high")       # agy's Sonnet stops at high
 SONNET_EFFORTS = ("low", "medium", "high", "xhigh")  # the Claude Code subagent
 EFFORTS = NEON_EFFORTS
 # --writer value -> writer name recorded in results
-WRITER_ALIASES = {"neon": "neon", "sonnet": "agy-sonnet"}
-AGY_WRITERS = ("neon", "agy-sonnet")
-RUN_SUFFIX = {"neon": "neon", "agy-sonnet": "agysonnet"}
-QUOTA_STATUS = {"neon": "NEON_QUOTA", "agy-sonnet": "SONNET_QUOTA"}
+WRITER_ALIASES = {"neon": "neon", "carbon": "carbon", "sonnet": "agy-sonnet"}
+AGY_WRITERS = ("neon", "carbon", "agy-sonnet")
+# Writers in agy's Gemini quota group: when one is out of quota, so is the other.
+GEMINI_WRITERS = ("neon", "carbon")
+# Per agy writer: the efforts agy offers, and the config keys of its default
+# effort and of its model-name prefix (model = prefix + effort).
+WRITER_MODELS = {
+    "neon": (NEON_EFFORTS, "neon_effort", "neon_model_prefix"),
+    "carbon": (CARBON_EFFORTS, "carbon_effort", "carbon_model_prefix"),
+    "agy-sonnet": (AGY_SONNET_EFFORTS, "agy_sonnet_effort", "agy_sonnet_model_prefix"),
+}
+RUN_SUFFIX = {"neon": "neon", "carbon": "carbon", "agy-sonnet": "agysonnet"}
+QUOTA_STATUS = {"neon": "NEON_QUOTA", "carbon": "CARBON_QUOTA", "agy-sonnet": "SONNET_QUOTA"}
 # agy shares one quota per model group; these are the bucket ids of `agy usage --json`.
-QUOTA_BUCKETS = {"neon": ("gemini-5h", "gemini-weekly"), "agy-sonnet": ("3p-5h", "3p-weekly")}
+QUOTA_BUCKETS = {"neon": ("gemini-5h", "gemini-weekly"), "carbon": ("gemini-5h", "gemini-weekly"),
+                 "agy-sonnet": ("3p-5h", "3p-weekly")}
 
 DEFAULT_CONFIG = {
     "neon_effort": "xhigh",
+    "carbon_effort": "high",
     "sonnet_effort": "xhigh",
     "agy_sonnet_effort": "high",
     "neon_model_prefix": "gemini-4-neon-",
+    "carbon_model_prefix": "gemini-4-carbon-",
     "agy_sonnet_model_prefix": "claude-sonnet-5-5-",
     "neon_5h_min_remaining": 0.05,
     "neon_weekly_min_remaining": 0.02,
@@ -143,7 +156,7 @@ ADDITIVE_KEYS = ("protected_paths", "watch_paths", "lit_allow_hosts", "agy_add_d
 # flagged in that same run, and every added folder is watched.)
 USER_ONLY_KEYS = ("lit_allow_hosts",)
 HOST_RE = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
-SESSION_KEYS = ("neon_effort", "sonnet_effort", "agy_sonnet_effort", "neon_5h_min_remaining",
+SESSION_KEYS = ("neon_effort", "carbon_effort", "sonnet_effort", "agy_sonnet_effort", "neon_5h_min_remaining",
                 "neon_weekly_min_remaining", "neon_5h_min_remaining_lit", "timeout_seconds",
                 "max_concurrent_neon")
 FRACTION_KEYS = ("neon_5h_min_remaining", "neon_weekly_min_remaining",
@@ -251,7 +264,8 @@ def _config_layer(path: Path) -> dict:
 
 def validate_config(cfg: dict) -> None:
     problems = []
-    for key, allowed in (("neon_effort", NEON_EFFORTS), ("sonnet_effort", SONNET_EFFORTS),
+    for key, allowed in (("neon_effort", NEON_EFFORTS), ("carbon_effort", CARBON_EFFORTS),
+                         ("sonnet_effort", SONNET_EFFORTS),
                          ("agy_sonnet_effort", AGY_SONNET_EFFORTS)):
         if cfg.get(key) not in allowed:
             problems.append(f"{key} must be one of {', '.join(allowed)} (got {cfg.get(key)!r})")
@@ -1283,7 +1297,8 @@ def cmd_quota(a) -> int:
     return EXIT_QUOTA if quota_ok(q) is False else EXIT_OK
 
 
-CONFIG_FLAGS = (("neon_effort", "neon_effort"), ("sonnet_effort", "sonnet_effort"),
+CONFIG_FLAGS = (("neon_effort", "neon_effort"), ("carbon_effort", "carbon_effort"),
+                ("sonnet_effort", "sonnet_effort"),
                 ("agy_sonnet_effort", "agy_sonnet_effort"),
                 ("five_hour_min", "neon_5h_min_remaining"),
                 ("weekly_min", "neon_weekly_min_remaining"),
@@ -1643,20 +1658,22 @@ def cmd_run(a) -> int:
         writer = WRITER_ALIASES[a.writer]
     else:
         writer = prev["writer"] if prev.get("writer") in AGY_WRITERS else "neon"
-    efforts = NEON_EFFORTS if writer == "neon" else AGY_SONNET_EFFORTS
+    efforts, effort_key, prefix_key = WRITER_MODELS[writer]
     if a.effort:
         effort = a.effort
     elif prev.get("writer") == writer and prev.get("effort") in efforts:
         effort = prev["effort"]
     else:
-        effort = cfg["neon_effort"] if writer == "neon" else cfg["agy_sonnet_effort"]
+        effort = cfg[effort_key]
     if effort not in efforts:
+        higher = ("use Neon (--writer neon)" if writer == "carbon"
+                  else "use the Claude Code subagent (fallback-start)")
+        name = "Carbon" if writer == "carbon" else "agy's Sonnet"
         emit({"status": "ERROR",
-              "error": f"agy's Sonnet offers {', '.join(efforts)} only (asked for {effort}); "
-                       "for a higher effort use the Claude Code subagent (fallback-start)"})
+              "error": f"{name} offers {', '.join(efforts)} only (asked for {effort}); "
+                       f"for a higher effort {higher}"})
         return EXIT_ERR
-    prefix = cfg["neon_model_prefix"] if writer == "neon" else cfg["agy_sonnet_model_prefix"]
-    model = prefix + effort
+    model = cfg[prefix_key] + effort
 
     brief_path = Path(a.task).resolve() if a.task else None
     brief = read_text(brief_path) if brief_path else ""
@@ -1689,7 +1706,7 @@ def cmd_run(a) -> int:
         quota_before = read_quota(cfg, writer, a.lit)
         if quota_ok(quota_before) is False:
             emit({"status": QUOTA_STATUS[writer], "writer": writer, "quota": quota_before,
-                  "next": ("try agy's Sonnet: run --writer sonnet" if writer == "neon"
+                  "next": ("try agy's Sonnet: run --writer sonnet" if writer in GEMINI_WRITERS
                            else "use the Claude Code Sonnet subagent: fallback-start")})
             return EXIT_QUOTA
         if quota_ok(quota_before) is None:
@@ -1882,7 +1899,7 @@ def cmd_run(a) -> int:
                               f"`apply --run {run_id}` copies it into the working tree and "
                               f"`revert --run {run_id}` discards it")
         if code == EXIT_QUOTA:
-            result["next"] = (("try agy's Sonnet (run --writer sonnet)" if writer == "neon"
+            result["next"] = (("try agy's Sonnet (run --writer sonnet)" if writer in GEMINI_WRITERS
                                else "use the Claude Code Sonnet subagent (fallback-start)")
                               + "; partial changes stay in the tree")
         elif status == "TIMEOUT" and result["conversation_id"]:
@@ -2381,7 +2398,7 @@ def main(argv: list[str] | None = None) -> int:
 
     q = command("quota", cmd_quota)
     q.add_argument("--writer", choices=sorted(WRITER_ALIASES), default="neon",
-                   help="neon (Gemini quota) or sonnet (agy's Claude quota)")
+                   help="neon or carbon (one Gemini quota) or sonnet (agy's Claude quota)")
     q.add_argument("--lit", action="store_true", help="apply the literature-run threshold")
 
     c = command("config", cmd_config)
@@ -2389,6 +2406,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="user: this machine (config.local.json); project: .neon/config.json; "
                         "session: .neon/session.json, expires after session_override_hours")
     c.add_argument("--neon-effort", choices=NEON_EFFORTS)
+    c.add_argument("--carbon-effort", choices=CARBON_EFFORTS)
     c.add_argument("--sonnet-effort", choices=SONNET_EFFORTS)
     c.add_argument("--agy-sonnet-effort", choices=AGY_SONNET_EFFORTS)
     c.add_argument("--five-hour-min", type=float)
@@ -2401,9 +2419,10 @@ def main(argv: list[str] | None = None) -> int:
     r = command("run", cmd_run)
     r.add_argument("--task", help="brief file (.neon/tasks/<name>.md)")
     r.add_argument("--writer", choices=sorted(WRITER_ALIASES),
-                   help="neon (default) or sonnet: agy's Sonnet, the first fallback")
+                   help="neon (default); carbon: Gemini 4 Carbon, in the same quota as Neon; "
+                        "sonnet: agy's Sonnet, the first fallback")
     r.add_argument("--effort", choices=NEON_EFFORTS,
-                   help="override the default effort (agy's Sonnet stops at high)")
+                   help="override the default effort (Carbon and agy's Sonnet stop at high)")
     r.add_argument("--resume", metavar="CONVERSATION_ID", help="continue an agy conversation")
     r.add_argument("--message", help="follow-up message for --resume")
     r.add_argument("--message-file", help="follow-up message file for --resume")
