@@ -16,7 +16,11 @@ the brief, in GEMINI.md, or in files the brief names.
 - **Acceptance**: a bullet that *starts* with a command in backticks is run by
   `neon.py verify` from the project root, and must exit 0. Other bullets are
   for the reviewer. Write commands that work in the project's shell, and never
-  put a command there you would not run yourself.
+  put a command there you would not run yourself. `verify` runs them through
+  the system shell without an activated environment, so name the project's
+  interpreter by its absolute path (`/opt/envs/proj/bin/python -m pytest ...`);
+  if that folder is outside the repository, it must be in `agy_add_dirs` for
+  the writer's own commands to reach it.
 - Everything else is prose for the writer.
 
 ## Sizing

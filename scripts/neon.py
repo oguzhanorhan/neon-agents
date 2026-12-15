@@ -115,6 +115,13 @@ DEFAULT_CONFIG = {
     # skill's own folder is always watched.
     "watch_paths": [],
     "watch_max_files": 5000,
+    # Folders outside the repository the writer's commands need, such as the
+    # environment of the project's interpreter. agy runs each command where only
+    # the workspace is visible: anything else is "No such file or directory".
+    # Each one is passed with --add-dir and watched (a digest per package folder).
+    # Usually set by the project, which knows its own environment; the session
+    # layer cannot set it.
+    "agy_add_dirs": [],
     # A --lit run gives uv a cache of its own in the run folder, removed when
     # the run ends. agy runs the writer's commands where they cannot write
     # outside the project, and uv's own cache is in the user's profile.
@@ -128,10 +135,12 @@ OUTPUT_FORMATS = ("stream-json", "json")
 # Lists a config layer can extend but never shorten, and the only keys the
 # short-lived session layer may set: a file inside the project (which a writer
 # can reach) must not be able to switch a guard off.
-ADDITIVE_KEYS = ("protected_paths", "watch_paths", "lit_allow_hosts")
+ADDITIVE_KEYS = ("protected_paths", "watch_paths", "lit_allow_hosts", "agy_add_dirs")
 # Keys only the skill's own config files may set, never a file inside the
 # project: a host opened there would let a later run send what it read to a
-# server of the writer's choosing.
+# server of the writer's choosing. (`agy_add_dirs` may come from the project:
+# its config is a protected file, so a writer that adds a folder there is
+# flagged in that same run, and every added folder is watched.)
 USER_ONLY_KEYS = ("lit_allow_hosts",)
 HOST_RE = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
 SESSION_KEYS = ("neon_effort", "sonnet_effort", "agy_sonnet_effort", "neon_5h_min_remaining",
@@ -161,6 +170,10 @@ EXIT_CODE_RE = re.compile(r"exited with code (-?\d+)")
 # The scope of a read-only round: it matches no path, so any change is flagged.
 NO_WRITES = ["(read-only round: nothing may change)"]
 WATCH_SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv"}
+# An added folder is watched as one digest per folder down to this depth
+# (`lib/python3.12/site-packages/<package>` in an environment), each covering
+# everything below it: a Python environment can hold some 100 000 files.
+ADDED_DIR_DEPTH = 4
 REPORT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -261,11 +274,28 @@ def validate_config(cfg: dict) -> None:
             if not isinstance(host, str) or not HOST_RE.fullmatch(host):
                 problems.append(f"lit_allow_hosts: {host!r} is not a plain host name "
                                 "(lower case, no scheme, path, wildcard or port)")
+    dirs = cfg.get("agy_add_dirs")
+    if not isinstance(dirs, list):
+        problems.append("agy_add_dirs must be a list of folders")
+    else:
+        for folder in dirs:
+            if not isinstance(folder, str) or not folder.strip() \
+                    or not expand_path(folder).is_absolute():
+                problems.append(f"agy_add_dirs: {folder!r} is not an absolute path")
     if cfg.get("agy_output_format") not in OUTPUT_FORMATS:
         problems.append(f"agy_output_format must be one of {', '.join(OUTPUT_FORMATS)} "
                         f"(got {cfg.get('agy_output_format')!r})")
     if problems:
         raise PrereqError("config: " + "; ".join(problems))
+
+
+def expand_path(text: str) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(text)))
+
+
+def added_dirs(cfg: dict) -> list[Path]:
+    """The ``agy_add_dirs`` folders, as paths."""
+    return [expand_path(d) for d in cfg.get("agy_add_dirs") or []]
 
 
 def _merge_layer(cfg: dict, layer: dict) -> None:
@@ -834,8 +864,7 @@ def outside_listing(root: Path, cfg: dict) -> dict[str, str]:
     out: dict[str, str] = {}
     limit = int(cfg.get("watch_max_files", 5000))
     here = root.resolve()
-    bases = [SKILL_DIR] + [Path(os.path.expandvars(os.path.expanduser(str(p))))
-                           for p in cfg.get("watch_paths", [])]
+    bases = [SKILL_DIR] + [expand_path(str(p)) for p in cfg.get("watch_paths", [])]
     for base in bases:
         base = Path(base)
         try:
@@ -857,7 +886,34 @@ def outside_listing(root: Path, cfg: dict) -> dict[str, str]:
             with contextlib.suppress(OSError):
                 st = f.stat()
                 out[str(f)] = f"{st.st_size}:{st.st_mtime_ns}"
+    for base in added_dirs(cfg):
+        with contextlib.suppress(OSError):
+            resolved = base.resolve()
+            if resolved == here or here in resolved.parents:
+                continue
+        out.update(folder_digests(base))
     return out
+
+
+def folder_digests(base: Path, depth: int = ADDED_DIR_DEPTH) -> dict[str, str]:
+    """One digest of names, sizes and times per folder ``depth`` levels down.
+
+    A key ends in the path separator and covers everything below that folder;
+    files nearer the top are covered by their own folder's key. Bytecode caches
+    are skipped: running Python from the folder may write them.
+    """
+    digests: dict = {}   # folder key -> running sha256
+    for folder, dirs, names in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if d not in WATCH_SKIP_DIRS)
+        rel = Path(folder).relative_to(base).parts
+        key = os.path.join(str(base), *rel[:depth]) + os.sep
+        h = digests.setdefault(key, hashlib.sha256())
+        h.update(("/".join(rel) + "\0").encode("utf-8", "replace"))
+        for name in sorted(names):
+            with contextlib.suppress(OSError):
+                st = os.lstat(os.path.join(folder, name))
+                h.update(f"{name}\0{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8", "replace"))
+    return {k: h.hexdigest()[:16] for k, h in digests.items()}
 
 
 def create_worktree(root: Path, run_id: str) -> Path:
@@ -1169,9 +1225,17 @@ FILE_POINTER = """Your complete task is in the file {path}. Read that whole file
 carry it out exactly as if its text were this message. Reply with the report it asks for."""
 
 
+ADD_DIRS_BLOCK = """
+Folders outside the project that your commands can use: {dirs}. Run what you need from \
+them as they are and write nothing there.
+"""
+
+
 def brief_prompt(brief_path: Path, brief: str, gemini: Path, lit: bool,
-                 plan: bool = False, structured: bool = False) -> str:
+                 plan: bool = False, structured: bool = False, read_dirs=()) -> str:
     head = (PLAN_PREAMBLE if plan else PREAMBLE).format(gemini=gemini)
+    if read_dirs:
+        head += ADD_DIRS_BLOCK.format(dirs=", ".join(str(d) for d in read_dirs))
     return (head + (LIT_BLOCK if lit else "") + (STRUCTURED_BLOCK if structured else "")
             + f"\n<<<BRIEF {brief_path}\n{brief.rstrip()}\nBRIEF>>>\n")
 
@@ -1544,6 +1608,10 @@ def cmd_run(a) -> int:
     agy = find_agy()
     if not agy:
         raise PrereqError("agy not found on PATH")
+    extra_dirs = added_dirs(cfg)
+    missing = [str(d) for d in extra_dirs if not d.is_dir()]
+    if missing:
+        raise PrereqError(f"agy_add_dirs: not a folder: {', '.join(missing)}")
     if a.lit and not find_uv():
         raise PrereqError("uv not installed; the literature skills need it")
     if a.lit and a.worktree:
@@ -1686,7 +1754,7 @@ def cmd_run(a) -> int:
                       + (STRUCTURED_BLOCK if structured else ""))
         else:
             prompt = brief_prompt(brief_path, brief, work / "GEMINI.md", a.lit,
-                                  plan=plan, structured=structured)
+                                  plan=plan, structured=structured, read_dirs=extra_dirs)
         prompt_file = run_dir / "prompt.md"
         write_text(prompt_file, prompt)
         # A long prompt does not fit on a command line (Windows stops near 32 000
@@ -1724,6 +1792,8 @@ def cmd_run(a) -> int:
             write_text(schema_file, read_text(custom) if custom.exists()
                        else json.dumps(REPORT_SCHEMA, indent=2))
             cmd += ["--json-schema", str(schema_file)]
+        for folder in extra_dirs:
+            cmd += ["--add-dir", str(folder)]
         if a.sandbox or cfg.get("agy_sandbox"):
             cmd.append("--sandbox")
         if a.resume:

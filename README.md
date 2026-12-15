@@ -222,7 +222,9 @@ values are refused with exit code 78. A layer can add to `protected_paths` and
 and the session layer only carries efforts, thresholds, the timeout and the
 concurrency limit. Network access is never granted from inside the project:
 `lit_allow_hosts` there is ignored, and so are `read_url` and `execute_url`
-rules in `.neon/agy-settings.json`.
+rules in `.neon/agy-settings.json`. Folders for the writer's commands
+(`agy_add_dirs`) come from the project's `.neon/config.json` or the skill's
+files, never from the session layer.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -247,6 +249,7 @@ rules in `.neon/agy-settings.json`.
 | `isolate_runs` | `false` | run every new task in its own worktree |
 | `watch_paths` | `[]` | folders outside the repository to compare before and after a run |
 | `watch_max_files` | `5000` | cap per watched folder |
+| `agy_add_dirs` | `[]` | absolute paths of folders outside the repository the writer's commands need (the project's Python environment, for one); passed with `--add-dir` and watched by folder digest; set it in the project's `.neon/config.json`, where the project's own paths belong |
 | `lit_own_uv_cache` | `true` | a `--lit` run gives uv a cache in its run folder and removes it afterwards (agy's sandbox cannot write to uv's own cache); `false` leaves uv alone |
 | `lit_allow_hosts` | `pypi.org`, `files.pythonhosted.org`, `arxiv.org`, `export.arxiv.org`, `api.openalex.org` | hosts a `--lit` run may read through agy's sandbox proxy; plain host names, set only in the skill's `config.json` or `config.local.json` |
 

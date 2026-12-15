@@ -1316,6 +1316,162 @@ class OutsideWatchTests(RepoCase):
         self.assertFalse(res["guards"]["violation"])
 
 
+class AddDirTests(RepoCase):
+    """agy runs each command where only the workspace is visible: an interpreter
+    outside it (a Python environment kept elsewhere, say) is 'No such file or
+    directory' unless its folder is added with --add-dir."""
+
+    def setUp(self):
+        super().setUp()
+        self.env = self.tmp / "envs" / "py"
+        (self.env / "bin").mkdir(parents=True)
+        (self.env / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+        site = self.env / "lib" / "python3.12" / "site-packages" / "pkg"
+        site.mkdir(parents=True)
+        (site / "mod.py").write_text("x = 1\n", encoding="utf-8")
+
+    def user_config(self, dirs):
+        neon.USER_CONFIG_PATH.write_text(json.dumps({"agy_add_dirs": dirs}), encoding="utf-8")
+
+    def project_config(self, dirs):
+        self.write(".neon/config.json", json.dumps({"agy_add_dirs": dirs}))
+
+    def command_of_run(self):
+        seen = {}
+
+        def writer(cmd, cwd, timeout):
+            seen["cmd"] = list(cmd)
+            seen["prompt"] = (Path(cmd[cmd.index("--log-file") + 1]).parent
+                              / "prompt.md").read_text(encoding="utf-8")
+            return 0, agy_reply(), "", False
+
+        code, printed, _ = self.cli("run", "--task", str(self.brief()), writer=writer)
+        return code, printed, seen
+
+    def added(self, cmd):
+        return [cmd[i + 1] for i, word in enumerate(cmd) if word == "--add-dir"]
+
+    def test_folder_from_the_user_config_is_added_to_the_workspace(self):
+        self.user_config([str(self.env)])
+
+        code, _, seen = self.command_of_run()
+
+        self.assertEqual(code, neon.EXIT_OK)
+        self.assertEqual(self.added(seen["cmd"]), [str(self.env)])
+
+    def test_prompt_names_the_added_folders(self):
+        self.user_config([str(self.env)])
+
+        _, _, seen = self.command_of_run()
+
+        self.assertIn(str(self.env), seen["prompt"])
+
+    def test_no_folder_is_added_by_default(self):
+        _, _, seen = self.command_of_run()
+
+        self.assertEqual(self.added(seen["cmd"]), [])
+
+    def test_project_config_adds_its_own_folders(self):
+        # The folder belongs to the project (its environment), so the project's
+        # own config names it and the skill's files stay free of local paths.
+        self.project_config([str(self.env)])
+
+        code, _, seen = self.command_of_run()
+
+        self.assertEqual(code, neon.EXIT_OK)
+        self.assertEqual(self.added(seen["cmd"]), [str(self.env)])
+
+    def test_project_and_user_folders_are_both_added(self):
+        other = self.tmp / "data"
+        other.mkdir()
+        self.user_config([str(other)])
+        self.project_config([str(self.env)])
+
+        _, _, seen = self.command_of_run()
+
+        self.assertEqual(self.added(seen["cmd"]), [str(other), str(self.env)])
+
+    def test_session_override_cannot_add_a_folder(self):
+        self.write(".neon/session.json", json.dumps(
+            {"set_at": time.time(), "values": {"agy_add_dirs": [str(self.env)]}}))
+
+        _, _, seen = self.command_of_run()
+
+        self.assertEqual(self.added(seen["cmd"]), [])
+
+    def test_a_run_that_adds_a_folder_to_the_project_config_is_flagged(self):
+        # .neon/config.json is within the writer's reach; it is a protected
+        # file, so a writer that adds a folder for the next run is caught.
+        self.project_config([str(self.env)])
+        run_dir = self.snapshot("r1")
+        self.project_config([str(self.env), str(self.tmp)])
+
+        res = neon.collect_changes(self.repo, run_dir, run_dir.name, ["src/"])
+
+        self.assertIn(".neon/config.json", res["guards"]["protected_changed"])
+        self.assertTrue(res["guards"]["violation"])
+
+    def test_folder_that_is_not_an_absolute_path_is_refused(self):
+        for bad in ("envs/py", "", 7, None):
+            with self.subTest(folder=bad):
+                self.user_config([bad])
+                with self.assertRaises(neon.PrereqError):
+                    neon.load_config(self.repo)
+
+    def test_missing_folder_stops_the_run_before_the_writer_starts(self):
+        self.user_config([str(self.tmp / "gone")])
+        writer = mock.Mock()
+
+        code, printed, _ = self.cli("run", "--task", str(self.brief()), writer=writer)
+
+        self.assertEqual(code, neon.EXIT_PREREQ)
+        self.assertIn("gone", printed.get("error", ""))
+        writer.assert_not_called()
+
+    def collect(self, run_dir):
+        return neon.collect_changes(self.repo, run_dir, run_dir.name, ["src/"])
+
+    def test_write_into_an_added_folder_is_a_violation(self):
+        self.user_config([str(self.env)])
+        run_dir = self.snapshot("r1")
+        (self.env / "lib" / "python3.12" / "site-packages" / "pkg" / "mod.py").write_text(
+            "x = 2\n", encoding="utf-8")
+        (self.env / "bin" / "tool").write_text("new\n", encoding="utf-8")
+
+        res = self.collect(run_dir)
+
+        changed = res["guards"]["outside_changed"]
+        self.assertTrue(any(str(self.env / "lib") in c for c in changed), changed)
+        self.assertTrue(any(str(self.env / "bin") in c for c in changed), changed)
+        self.assertTrue(res["guards"]["violation"])
+
+    def test_untouched_added_folder_is_no_violation(self):
+        self.user_config([str(self.env)])
+        run_dir = self.snapshot("r1")
+        # Running Python from the folder may write bytecode caches there.
+        cache = self.env / "lib" / "python3.12" / "site-packages" / "pkg" / "__pycache__"
+        cache.mkdir()
+        (cache / "mod.cpython-312.pyc").write_bytes(b"\0")
+
+        res = self.collect(run_dir)
+
+        self.assertEqual(res["guards"]["outside_changed"], [])
+        self.assertFalse(res["guards"]["violation"])
+
+    def test_snapshot_of_a_large_added_folder_stays_small(self):
+        # A Python environment can hold some 100 000 files; the run record keeps
+        # a digest per package folder, not a line per file.
+        site = self.env / "lib" / "python3.12" / "site-packages" / "pkg"
+        for i in range(300):
+            (site / f"m{i}.py").write_text("x\n", encoding="utf-8")
+        self.user_config([str(self.env)])
+
+        run_dir = self.snapshot("r1")
+
+        snap = json.loads((run_dir / "snapshot.json").read_text(encoding="utf-8"))
+        self.assertLess(len([k for k in snap["outside"] if str(self.env) in k]), 10)
+
+
 # ------------------------------------------------------- agy conversations
 class ConversationTests(RepoCase):
     def test_conversations_of_the_project_are_listed_with_their_runs(self):
