@@ -869,8 +869,14 @@ def create_worktree(root: Path, run_id: str) -> Path:
 
 
 def sync_rules(root: Path, work: Path) -> None:
-    """GEMINI.md is not tracked, so a fresh checkout does not have it."""
+    """Copy GEMINI.md in: it is usually not tracked, so a fresh checkout lacks it.
+
+    A project that does track it gets the checked-out copy replaced by one with
+    an older time stamp; git then takes the index for stale and `stash create`
+    fails, without a message, until the index is refreshed.
+    """
     shutil.copy2(root / "GEMINI.md", work / "GEMINI.md")
+    git(work, "update-index", "-q", "--refresh", check=False)
 
 
 def remove_worktree(root: Path, path: Path) -> None:
@@ -1656,11 +1662,15 @@ def cmd_run(a) -> int:
     uv_cache = None
     snap = None
     snapshot_taken = False
+    new_worktree = None   # made by this round: removed again if the round never starts
     started = _dt.datetime.now()
     # Whatever happens below, result.json is written and the active record is closed.
     try:
         if isolate:
-            work = prev_work or create_worktree(root, run_id)
+            if prev_work:
+                work = prev_work
+            else:
+                work = new_worktree = create_worktree(root, run_id)
             sync_rules(root, work)
             result.update({"worktree": str(work), "isolated": True})
         snap = take_snapshot(work, run_dir, cfg)
@@ -1819,6 +1829,12 @@ def cmd_run(a) -> int:
         if snapshot_taken and "guards" not in result:
             with contextlib.suppress(Exception):
                 result.update(collect_changes(work, run_dir, run_id, guard_scope, cfg, snap))
+        if new_worktree is not None and not snapshot_taken:
+            # The writer never ran there: leave no checkout behind.
+            with contextlib.suppress(Exception):
+                remove_worktree(root, new_worktree)
+            result.pop("worktree", None)
+            result.pop("isolated", None)
         result["seconds"] = round((_dt.datetime.now() - started).total_seconds(), 1)
         if uv_cache is not None:
             # Packages in it are code the next run would execute: never keep it.
@@ -1841,11 +1857,15 @@ def start_fallback(root: Path, a, cfg: dict) -> tuple[str, Path, list[str], Path
     require_clean_base(root)
     run_id, run_dir = new_run_dir(root, f"{brief_path.stem}-{now_stamp()}-{a.writer}")
     isolate = bool(a.worktree or cfg["isolate_runs"])
-    work = root
-    if isolate:
-        work = create_worktree(root, run_id)
-        sync_rules(root, work)
-    take_snapshot(work, run_dir, cfg)
+    work = create_worktree(root, run_id) if isolate else root
+    try:
+        if isolate:
+            sync_rules(root, work)
+        take_snapshot(work, run_dir, cfg)
+    except BaseException:
+        if isolate:
+            remove_worktree(root, work)
+        raise
     register_active(root, run_id, a.writer, scope, None, isolated=isolate)
     write_text(run_dir / "meta.json", json.dumps(
         {"task": str(brief_path), "scope": scope, "writer": a.writer,

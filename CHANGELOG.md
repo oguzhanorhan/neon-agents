@@ -41,6 +41,11 @@
   baseline of a run is held in memory.
 - `quota_used` is `null` for a window in which more quota was left after the
   run than before it (the window rolled on), where it used to be negative.
+- `run --worktree` no longer fails with `git stash create:` (exit 1) in a
+  project that tracks `GEMINI.md`: the worktree's index is refreshed after the
+  rules file is copied in.
+- A worktree made for a run or a `fallback-start` that failed before the writer
+  started is removed again.
 
 ## 0.2.0
 

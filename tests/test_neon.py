@@ -1187,6 +1187,38 @@ class WorktreeTests(RepoCase):
         self.assertFalse(worktree.exists())
         self.assertEqual((self.repo / "src/a.py").read_text(encoding="utf-8"), "value = 1\n")
 
+    def test_isolated_run_works_when_the_rules_file_is_tracked(self):
+        # A tracked GEMINI.md is overwritten in the fresh checkout with an older
+        # mtime; git then refused `stash create` (exit 1, no message) until the
+        # index was refreshed.
+        self.git("add", "-f", "GEMINI.md")
+        self.git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "track the rules file")
+        old = time.time() - 86400
+        os.utime(self.repo / "GEMINI.md", (old, old))
+
+        code, printed, _ = self.isolated_run()
+
+        self.assertEqual(code, neon.EXIT_OK, self.result_of(printed).get("error"))
+        self.assertEqual(printed["changed_files"], ["src/a.py"])
+
+    def test_a_failed_isolated_run_removes_the_worktree_it_created(self):
+        with mock.patch.object(neon, "take_snapshot", side_effect=RuntimeError("boom")):
+            code, printed, _ = self.isolated_run()
+
+        self.assertEqual(code, neon.EXIT_ERR)
+        worktrees = self.repo / ".neon" / "worktrees"
+        self.assertEqual(list(worktrees.iterdir()) if worktrees.exists() else [], [])
+        self.assertEqual(self.git("worktree", "list", "--porcelain").count("worktree "), 1)
+
+    def test_a_failed_fallback_start_removes_the_worktree_it_created(self):
+        with mock.patch.object(neon, "take_snapshot", side_effect=RuntimeError("boom")):
+            code, _, _ = self.cli("fallback-start", "--task", str(self.brief()), "--worktree")
+
+        self.assertEqual(code, neon.EXIT_ERR)
+        worktrees = self.repo / ".neon" / "worktrees"
+        self.assertEqual(list(worktrees.iterdir()) if worktrees.exists() else [], [])
+        self.assertEqual(self.git("worktree", "list", "--porcelain").count("worktree "), 1)
+
     def test_fix_round_continues_in_the_same_worktree(self):
         seen = []
         self.isolated_run(seen=seen)
