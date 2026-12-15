@@ -66,22 +66,35 @@ EXIT_QUOTA, EXIT_EMPTY, EXIT_GUARD = 75, 76, 77
 EXIT_PREREQ, EXIT_BUSY, EXIT_TIMEOUT = 78, 79, 124
 
 NEON_EFFORTS = ("low", "medium", "high", "xhigh")
+CARBON_EFFORTS = ("low", "medium", "high")           # agy offers Carbon up to high
 AGY_SONNET_EFFORTS = ("low", "medium", "high")       # agy's Sonnet stops at high
 SONNET_EFFORTS = ("low", "medium", "high", "xhigh")  # the Claude Code subagent
 EFFORTS = NEON_EFFORTS
 # --writer value -> writer name recorded in results
-WRITER_ALIASES = {"neon": "neon", "sonnet": "agy-sonnet"}
-AGY_WRITERS = ("neon", "agy-sonnet")
-RUN_SUFFIX = {"neon": "neon", "agy-sonnet": "agysonnet"}
-QUOTA_STATUS = {"neon": "NEON_QUOTA", "agy-sonnet": "SONNET_QUOTA"}
+WRITER_ALIASES = {"neon": "neon", "carbon": "carbon", "sonnet": "agy-sonnet"}
+AGY_WRITERS = ("neon", "carbon", "agy-sonnet")
+# Writers in agy's Gemini quota group: when one is out of quota, so is the other.
+GEMINI_WRITERS = ("neon", "carbon")
+# Per agy writer: the efforts agy offers, and the config keys of its default
+# effort and of its model-name prefix (model = prefix + effort).
+WRITER_MODELS = {
+    "neon": (NEON_EFFORTS, "neon_effort", "neon_model_prefix"),
+    "carbon": (CARBON_EFFORTS, "carbon_effort", "carbon_model_prefix"),
+    "agy-sonnet": (AGY_SONNET_EFFORTS, "agy_sonnet_effort", "agy_sonnet_model_prefix"),
+}
+RUN_SUFFIX = {"neon": "neon", "carbon": "carbon", "agy-sonnet": "agysonnet"}
+QUOTA_STATUS = {"neon": "NEON_QUOTA", "carbon": "CARBON_QUOTA", "agy-sonnet": "SONNET_QUOTA"}
 # agy shares one quota per model group; these are the bucket ids of `agy usage --json`.
-QUOTA_BUCKETS = {"neon": ("gemini-5h", "gemini-weekly"), "agy-sonnet": ("3p-5h", "3p-weekly")}
+QUOTA_BUCKETS = {"neon": ("gemini-5h", "gemini-weekly"), "carbon": ("gemini-5h", "gemini-weekly"),
+                 "agy-sonnet": ("3p-5h", "3p-weekly")}
 
 DEFAULT_CONFIG = {
     "neon_effort": "xhigh",
+    "carbon_effort": "high",
     "sonnet_effort": "xhigh",
     "agy_sonnet_effort": "high",
     "neon_model_prefix": "gemini-4-neon-",
+    "carbon_model_prefix": "gemini-4-carbon-",
     "agy_sonnet_model_prefix": "claude-sonnet-5-5-",
     "neon_5h_min_remaining": 0.05,
     "neon_weekly_min_remaining": 0.02,
@@ -115,6 +128,13 @@ DEFAULT_CONFIG = {
     # skill's own folder is always watched.
     "watch_paths": [],
     "watch_max_files": 5000,
+    # Folders outside the repository the writer's commands need, such as the
+    # environment of the project's interpreter. agy runs each command where only
+    # the workspace is visible: anything else is "No such file or directory".
+    # Each one is passed with --add-dir and watched (a digest per package folder).
+    # Usually set by the project, which knows its own environment; the session
+    # layer cannot set it.
+    "agy_add_dirs": [],
     # A --lit run gives uv a cache of its own in the run folder, removed when
     # the run ends. agy runs the writer's commands where they cannot write
     # outside the project, and uv's own cache is in the user's profile.
@@ -128,13 +148,15 @@ OUTPUT_FORMATS = ("stream-json", "json")
 # Lists a config layer can extend but never shorten, and the only keys the
 # short-lived session layer may set: a file inside the project (which a writer
 # can reach) must not be able to switch a guard off.
-ADDITIVE_KEYS = ("protected_paths", "watch_paths", "lit_allow_hosts")
+ADDITIVE_KEYS = ("protected_paths", "watch_paths", "lit_allow_hosts", "agy_add_dirs")
 # Keys only the skill's own config files may set, never a file inside the
 # project: a host opened there would let a later run send what it read to a
-# server of the writer's choosing.
+# server of the writer's choosing. (`agy_add_dirs` may come from the project:
+# its config is a protected file, so a writer that adds a folder there is
+# flagged in that same run, and every added folder is watched.)
 USER_ONLY_KEYS = ("lit_allow_hosts",)
 HOST_RE = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
-SESSION_KEYS = ("neon_effort", "sonnet_effort", "agy_sonnet_effort", "neon_5h_min_remaining",
+SESSION_KEYS = ("neon_effort", "carbon_effort", "sonnet_effort", "agy_sonnet_effort", "neon_5h_min_remaining",
                 "neon_weekly_min_remaining", "neon_5h_min_remaining_lit", "timeout_seconds",
                 "max_concurrent_neon")
 FRACTION_KEYS = ("neon_5h_min_remaining", "neon_weekly_min_remaining",
@@ -161,6 +183,10 @@ EXIT_CODE_RE = re.compile(r"exited with code (-?\d+)")
 # The scope of a read-only round: it matches no path, so any change is flagged.
 NO_WRITES = ["(read-only round: nothing may change)"]
 WATCH_SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv"}
+# An added folder is watched as one digest per folder down to this depth
+# (`lib/python3.12/site-packages/<package>` in an environment), each covering
+# everything below it: a Python environment can hold some 100 000 files.
+ADDED_DIR_DEPTH = 4
 REPORT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -238,7 +264,8 @@ def _config_layer(path: Path) -> dict:
 
 def validate_config(cfg: dict) -> None:
     problems = []
-    for key, allowed in (("neon_effort", NEON_EFFORTS), ("sonnet_effort", SONNET_EFFORTS),
+    for key, allowed in (("neon_effort", NEON_EFFORTS), ("carbon_effort", CARBON_EFFORTS),
+                         ("sonnet_effort", SONNET_EFFORTS),
                          ("agy_sonnet_effort", AGY_SONNET_EFFORTS)):
         if cfg.get(key) not in allowed:
             problems.append(f"{key} must be one of {', '.join(allowed)} (got {cfg.get(key)!r})")
@@ -261,11 +288,28 @@ def validate_config(cfg: dict) -> None:
             if not isinstance(host, str) or not HOST_RE.fullmatch(host):
                 problems.append(f"lit_allow_hosts: {host!r} is not a plain host name "
                                 "(lower case, no scheme, path, wildcard or port)")
+    dirs = cfg.get("agy_add_dirs")
+    if not isinstance(dirs, list):
+        problems.append("agy_add_dirs must be a list of folders")
+    else:
+        for folder in dirs:
+            if not isinstance(folder, str) or not folder.strip() \
+                    or not expand_path(folder).is_absolute():
+                problems.append(f"agy_add_dirs: {folder!r} is not an absolute path")
     if cfg.get("agy_output_format") not in OUTPUT_FORMATS:
         problems.append(f"agy_output_format must be one of {', '.join(OUTPUT_FORMATS)} "
                         f"(got {cfg.get('agy_output_format')!r})")
     if problems:
         raise PrereqError("config: " + "; ".join(problems))
+
+
+def expand_path(text: str) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(text)))
+
+
+def added_dirs(cfg: dict) -> list[Path]:
+    """The ``agy_add_dirs`` folders, as paths."""
+    return [expand_path(d) for d in cfg.get("agy_add_dirs") or []]
 
 
 def _merge_layer(cfg: dict, layer: dict) -> None:
@@ -834,8 +878,7 @@ def outside_listing(root: Path, cfg: dict) -> dict[str, str]:
     out: dict[str, str] = {}
     limit = int(cfg.get("watch_max_files", 5000))
     here = root.resolve()
-    bases = [SKILL_DIR] + [Path(os.path.expandvars(os.path.expanduser(str(p))))
-                           for p in cfg.get("watch_paths", [])]
+    bases = [SKILL_DIR] + [expand_path(str(p)) for p in cfg.get("watch_paths", [])]
     for base in bases:
         base = Path(base)
         try:
@@ -857,7 +900,34 @@ def outside_listing(root: Path, cfg: dict) -> dict[str, str]:
             with contextlib.suppress(OSError):
                 st = f.stat()
                 out[str(f)] = f"{st.st_size}:{st.st_mtime_ns}"
+    for base in added_dirs(cfg):
+        with contextlib.suppress(OSError):
+            resolved = base.resolve()
+            if resolved == here or here in resolved.parents:
+                continue
+        out.update(folder_digests(base))
     return out
+
+
+def folder_digests(base: Path, depth: int = ADDED_DIR_DEPTH) -> dict[str, str]:
+    """One digest of names, sizes and times per folder ``depth`` levels down.
+
+    A key ends in the path separator and covers everything below that folder;
+    files nearer the top are covered by their own folder's key. Bytecode caches
+    are skipped: running Python from the folder may write them.
+    """
+    digests: dict = {}   # folder key -> running sha256
+    for folder, dirs, names in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if d not in WATCH_SKIP_DIRS)
+        rel = Path(folder).relative_to(base).parts
+        key = os.path.join(str(base), *rel[:depth]) + os.sep
+        h = digests.setdefault(key, hashlib.sha256())
+        h.update(("/".join(rel) + "\0").encode("utf-8", "replace"))
+        for name in sorted(names):
+            with contextlib.suppress(OSError):
+                st = os.lstat(os.path.join(folder, name))
+                h.update(f"{name}\0{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8", "replace"))
+    return {k: h.hexdigest()[:16] for k, h in digests.items()}
 
 
 def create_worktree(root: Path, run_id: str) -> Path:
@@ -869,8 +939,14 @@ def create_worktree(root: Path, run_id: str) -> Path:
 
 
 def sync_rules(root: Path, work: Path) -> None:
-    """GEMINI.md is not tracked, so a fresh checkout does not have it."""
+    """Copy GEMINI.md in: it is usually not tracked, so a fresh checkout lacks it.
+
+    A project that does track it gets the checked-out copy replaced by one with
+    an older time stamp; git then takes the index for stale and `stash create`
+    fails, without a message, until the index is refreshed.
+    """
     shutil.copy2(root / "GEMINI.md", work / "GEMINI.md")
+    git(work, "update-index", "-q", "--refresh", check=False)
 
 
 def remove_worktree(root: Path, path: Path) -> None:
@@ -1163,9 +1239,17 @@ FILE_POINTER = """Your complete task is in the file {path}. Read that whole file
 carry it out exactly as if its text were this message. Reply with the report it asks for."""
 
 
+ADD_DIRS_BLOCK = """
+Folders outside the project that your commands can use: {dirs}. Run what you need from \
+them as they are and write nothing there.
+"""
+
+
 def brief_prompt(brief_path: Path, brief: str, gemini: Path, lit: bool,
-                 plan: bool = False, structured: bool = False) -> str:
+                 plan: bool = False, structured: bool = False, read_dirs=()) -> str:
     head = (PLAN_PREAMBLE if plan else PREAMBLE).format(gemini=gemini)
+    if read_dirs:
+        head += ADD_DIRS_BLOCK.format(dirs=", ".join(str(d) for d in read_dirs))
     return (head + (LIT_BLOCK if lit else "") + (STRUCTURED_BLOCK if structured else "")
             + f"\n<<<BRIEF {brief_path}\n{brief.rstrip()}\nBRIEF>>>\n")
 
@@ -1213,7 +1297,8 @@ def cmd_quota(a) -> int:
     return EXIT_QUOTA if quota_ok(q) is False else EXIT_OK
 
 
-CONFIG_FLAGS = (("neon_effort", "neon_effort"), ("sonnet_effort", "sonnet_effort"),
+CONFIG_FLAGS = (("neon_effort", "neon_effort"), ("carbon_effort", "carbon_effort"),
+                ("sonnet_effort", "sonnet_effort"),
                 ("agy_sonnet_effort", "agy_sonnet_effort"),
                 ("five_hour_min", "neon_5h_min_remaining"),
                 ("weekly_min", "neon_weekly_min_remaining"),
@@ -1538,6 +1623,10 @@ def cmd_run(a) -> int:
     agy = find_agy()
     if not agy:
         raise PrereqError("agy not found on PATH")
+    extra_dirs = added_dirs(cfg)
+    missing = [str(d) for d in extra_dirs if not d.is_dir()]
+    if missing:
+        raise PrereqError(f"agy_add_dirs: not a folder: {', '.join(missing)}")
     if a.lit and not find_uv():
         raise PrereqError("uv not installed; the literature skills need it")
     if a.lit and a.worktree:
@@ -1569,20 +1658,22 @@ def cmd_run(a) -> int:
         writer = WRITER_ALIASES[a.writer]
     else:
         writer = prev["writer"] if prev.get("writer") in AGY_WRITERS else "neon"
-    efforts = NEON_EFFORTS if writer == "neon" else AGY_SONNET_EFFORTS
+    efforts, effort_key, prefix_key = WRITER_MODELS[writer]
     if a.effort:
         effort = a.effort
     elif prev.get("writer") == writer and prev.get("effort") in efforts:
         effort = prev["effort"]
     else:
-        effort = cfg["neon_effort"] if writer == "neon" else cfg["agy_sonnet_effort"]
+        effort = cfg[effort_key]
     if effort not in efforts:
+        higher = ("use Neon (--writer neon)" if writer == "carbon"
+                  else "use the Claude Code subagent (fallback-start)")
+        name = "Carbon" if writer == "carbon" else "agy's Sonnet"
         emit({"status": "ERROR",
-              "error": f"agy's Sonnet offers {', '.join(efforts)} only (asked for {effort}); "
-                       "for a higher effort use the Claude Code subagent (fallback-start)"})
+              "error": f"{name} offers {', '.join(efforts)} only (asked for {effort}); "
+                       f"for a higher effort {higher}"})
         return EXIT_ERR
-    prefix = cfg["neon_model_prefix"] if writer == "neon" else cfg["agy_sonnet_model_prefix"]
-    model = prefix + effort
+    model = cfg[prefix_key] + effort
 
     brief_path = Path(a.task).resolve() if a.task else None
     brief = read_text(brief_path) if brief_path else ""
@@ -1615,7 +1706,7 @@ def cmd_run(a) -> int:
         quota_before = read_quota(cfg, writer, a.lit)
         if quota_ok(quota_before) is False:
             emit({"status": QUOTA_STATUS[writer], "writer": writer, "quota": quota_before,
-                  "next": ("try agy's Sonnet: run --writer sonnet" if writer == "neon"
+                  "next": ("try agy's Sonnet: run --writer sonnet" if writer in GEMINI_WRITERS
                            else "use the Claude Code Sonnet subagent: fallback-start")})
             return EXIT_QUOTA
         if quota_ok(quota_before) is None:
@@ -1656,11 +1747,15 @@ def cmd_run(a) -> int:
     uv_cache = None
     snap = None
     snapshot_taken = False
+    new_worktree = None   # made by this round: removed again if the round never starts
     started = _dt.datetime.now()
     # Whatever happens below, result.json is written and the active record is closed.
     try:
         if isolate:
-            work = prev_work or create_worktree(root, run_id)
+            if prev_work:
+                work = prev_work
+            else:
+                work = new_worktree = create_worktree(root, run_id)
             sync_rules(root, work)
             result.update({"worktree": str(work), "isolated": True})
         snap = take_snapshot(work, run_dir, cfg)
@@ -1676,7 +1771,7 @@ def cmd_run(a) -> int:
                       + (STRUCTURED_BLOCK if structured else ""))
         else:
             prompt = brief_prompt(brief_path, brief, work / "GEMINI.md", a.lit,
-                                  plan=plan, structured=structured)
+                                  plan=plan, structured=structured, read_dirs=extra_dirs)
         prompt_file = run_dir / "prompt.md"
         write_text(prompt_file, prompt)
         # A long prompt does not fit on a command line (Windows stops near 32 000
@@ -1714,6 +1809,8 @@ def cmd_run(a) -> int:
             write_text(schema_file, read_text(custom) if custom.exists()
                        else json.dumps(REPORT_SCHEMA, indent=2))
             cmd += ["--json-schema", str(schema_file)]
+        for folder in extra_dirs:
+            cmd += ["--add-dir", str(folder)]
         if a.sandbox or cfg.get("agy_sandbox"):
             cmd.append("--sandbox")
         if a.resume:
@@ -1802,7 +1899,7 @@ def cmd_run(a) -> int:
                               f"`apply --run {run_id}` copies it into the working tree and "
                               f"`revert --run {run_id}` discards it")
         if code == EXIT_QUOTA:
-            result["next"] = (("try agy's Sonnet (run --writer sonnet)" if writer == "neon"
+            result["next"] = (("try agy's Sonnet (run --writer sonnet)" if writer in GEMINI_WRITERS
                                else "use the Claude Code Sonnet subagent (fallback-start)")
                               + "; partial changes stay in the tree")
         elif status == "TIMEOUT" and result["conversation_id"]:
@@ -1819,6 +1916,12 @@ def cmd_run(a) -> int:
         if snapshot_taken and "guards" not in result:
             with contextlib.suppress(Exception):
                 result.update(collect_changes(work, run_dir, run_id, guard_scope, cfg, snap))
+        if new_worktree is not None and not snapshot_taken:
+            # The writer never ran there: leave no checkout behind.
+            with contextlib.suppress(Exception):
+                remove_worktree(root, new_worktree)
+            result.pop("worktree", None)
+            result.pop("isolated", None)
         result["seconds"] = round((_dt.datetime.now() - started).total_seconds(), 1)
         if uv_cache is not None:
             # Packages in it are code the next run would execute: never keep it.
@@ -1841,11 +1944,15 @@ def start_fallback(root: Path, a, cfg: dict) -> tuple[str, Path, list[str], Path
     require_clean_base(root)
     run_id, run_dir = new_run_dir(root, f"{brief_path.stem}-{now_stamp()}-{a.writer}")
     isolate = bool(a.worktree or cfg["isolate_runs"])
-    work = root
-    if isolate:
-        work = create_worktree(root, run_id)
-        sync_rules(root, work)
-    take_snapshot(work, run_dir, cfg)
+    work = create_worktree(root, run_id) if isolate else root
+    try:
+        if isolate:
+            sync_rules(root, work)
+        take_snapshot(work, run_dir, cfg)
+    except BaseException:
+        if isolate:
+            remove_worktree(root, work)
+        raise
     register_active(root, run_id, a.writer, scope, None, isolated=isolate)
     write_text(run_dir / "meta.json", json.dumps(
         {"task": str(brief_path), "scope": scope, "writer": a.writer,
@@ -2291,7 +2398,7 @@ def main(argv: list[str] | None = None) -> int:
 
     q = command("quota", cmd_quota)
     q.add_argument("--writer", choices=sorted(WRITER_ALIASES), default="neon",
-                   help="neon (Gemini quota) or sonnet (agy's Claude quota)")
+                   help="neon or carbon (one Gemini quota) or sonnet (agy's Claude quota)")
     q.add_argument("--lit", action="store_true", help="apply the literature-run threshold")
 
     c = command("config", cmd_config)
@@ -2299,6 +2406,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="user: this machine (config.local.json); project: .neon/config.json; "
                         "session: .neon/session.json, expires after session_override_hours")
     c.add_argument("--neon-effort", choices=NEON_EFFORTS)
+    c.add_argument("--carbon-effort", choices=CARBON_EFFORTS)
     c.add_argument("--sonnet-effort", choices=SONNET_EFFORTS)
     c.add_argument("--agy-sonnet-effort", choices=AGY_SONNET_EFFORTS)
     c.add_argument("--five-hour-min", type=float)
@@ -2311,9 +2419,10 @@ def main(argv: list[str] | None = None) -> int:
     r = command("run", cmd_run)
     r.add_argument("--task", help="brief file (.neon/tasks/<name>.md)")
     r.add_argument("--writer", choices=sorted(WRITER_ALIASES),
-                   help="neon (default) or sonnet: agy's Sonnet, the first fallback")
+                   help="neon (default); carbon: Gemini 4 Carbon, in the same quota as Neon; "
+                        "sonnet: agy's Sonnet, the first fallback")
     r.add_argument("--effort", choices=NEON_EFFORTS,
-                   help="override the default effort (agy's Sonnet stops at high)")
+                   help="override the default effort (Carbon and agy's Sonnet stop at high)")
     r.add_argument("--resume", metavar="CONVERSATION_ID", help="continue an agy conversation")
     r.add_argument("--message", help="follow-up message for --resume")
     r.add_argument("--message-file", help="follow-up message file for --resume")

@@ -1,8 +1,10 @@
 {
   "neon_effort": "xhigh",
+  "carbon_effort": "high",
   "sonnet_effort": "xhigh",
   "agy_sonnet_effort": "high",
   "neon_model_prefix": "gemini-4-neon-",
+  "carbon_model_prefix": "gemini-4-carbon-",
   "agy_sonnet_model_prefix": "claude-sonnet-5-5-",
   "neon_5h_min_remaining": 0.05,
   "neon_5h_min_remaining_lit": 0.15,

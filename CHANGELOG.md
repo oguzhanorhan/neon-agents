@@ -41,6 +41,24 @@
   baseline of a run is held in memory.
 - `quota_used` is `null` for a window in which more quota was left after the
   run than before it (the window rolled on), where it used to be negative.
+- `agy_add_dirs`: folders outside the repository that the writer's commands
+  need, such as the project's Python environment, passed to agy with
+  `--add-dir`. agy runs each command where only the workspace is visible, so an
+  interpreter outside it was "No such file or directory" (exit 127), and the
+  writer reported its checks as impossible. The project names its folders in
+  `.neon/config.json` (a protected file; the session layer cannot add any),
+  they are named in the writer's prompt and watched as one digest per folder
+  four levels down, and a missing folder stops the run (exit 78).
+- `run --writer carbon`: Gemini 4 Carbon as a writer, at `low`, `medium` or
+  `high` (`gemini-4-carbon-<effort>`; `carbon_effort`, default `high`,
+  `carbon_model_prefix`, `config --carbon-effort`). agy counts it in Neon's
+  Gemini quota, so it is no fallback: its exit 75 (`CARBON_QUOTA`) points to
+  agy's Sonnet, and `xhigh` is refused with a pointer to Neon.
+- `run --worktree` no longer fails with `git stash create:` (exit 1) in a
+  project that tracks `GEMINI.md`: the worktree's index is refreshed after the
+  rules file is copied in.
+- A worktree made for a run or a `fallback-start` that failed before the writer
+  started is removed again.
 
 ## 0.2.0
 

@@ -351,6 +351,15 @@ class QuotaJudgeTests(unittest.TestCase):
         self.assertFalse(verdict["ok"])
         self.assertEqual(verdict["five_hour"]["remaining"], 0.01)
 
+    def test_carbon_shares_the_gemini_buckets_with_neon(self):
+        # agy counts Neon and Carbon in one quota group: Carbon is another
+        # writer, not a way round an exhausted Neon quota.
+        carbon = neon.judge_quota(self.BUCKETS, neon.DEFAULT_CONFIG, "carbon")
+        gemini = neon.judge_quota(self.BUCKETS, neon.DEFAULT_CONFIG, "neon")
+
+        self.assertEqual((carbon["five_hour"], carbon["weekly"]),
+                         (gemini["five_hour"], gemini["weekly"]))
+
 
 # ------------------------------------------------------------ change guards
 class CollectTests(RepoCase):
@@ -700,6 +709,46 @@ class RunCommandTests(RepoCase):
         self.assertEqual((code, printed["status"]), (neon.EXIT_QUOTA, "SONNET_QUOTA"))
         runner.assert_not_called()
 
+    def test_carbon_writer_runs_gemini_4_carbon_at_high_by_default(self):
+        _, printed, runner = self.run_task(extra=("--writer", "carbon"))
+
+        self.assertEqual(self.agy_arg(runner, "--model"), "gemini-4-carbon-high")
+        self.assertEqual(self.result_of(printed)["writer"], "carbon")
+        self.assertTrue(printed["run_id"].endswith("-carbon"), printed["run_id"])
+
+    def test_carbon_writer_offers_low_medium_and_high(self):
+        for effort in ("low", "medium", "high"):
+            with self.subTest(effort=effort):
+                _, _, runner = self.cli("run", "--task", str(self.brief()), "--writer", "carbon",
+                                        "--effort", effort, writer=self.editing({}))
+
+                self.assertEqual(self.agy_arg(runner, "--model"), f"gemini-4-carbon-{effort}")
+
+    def test_carbon_writer_refuses_xhigh_and_points_to_neon(self):
+        code, printed, runner = self.cli("run", "--task", str(self.brief()),
+                                         "--writer", "carbon", "--effort", "xhigh")
+
+        self.assertEqual(code, neon.EXIT_ERR)
+        self.assertIn("--writer neon", printed["error"])
+        runner.assert_not_called()
+
+    def test_resume_keeps_the_carbon_writer_and_its_effort(self):
+        self.run_task(extra=("--writer", "carbon", "--effort", "low"))
+
+        _, printed, runner = self.cli("run", "--resume", CONV, "--message", "fix it",
+                                      writer=self.editing({"src/a.py": "value = 3\n"}))
+
+        self.assertEqual(self.agy_arg(runner, "--model"), "gemini-4-carbon-low")
+        self.assertEqual(self.result_of(printed)["writer"], "carbon")
+
+    def test_exhausted_carbon_quota_points_to_agys_sonnet_not_to_neon(self):
+        code, printed, runner = self.cli("run", "--task", str(self.brief()),
+                                         "--writer", "carbon", quota=QUOTA_OUT)
+
+        self.assertEqual((code, printed["status"]), (neon.EXIT_QUOTA, "CARBON_QUOTA"))
+        self.assertIn("--writer sonnet", printed["next"])
+        runner.assert_not_called()
+
     def test_busy_run_is_refused_without_leaving_an_active_record(self):
         for name in ("one", "two"):
             neon.register_active(self.repo, name, "neon", ["a/"], os.getpid())
@@ -798,6 +847,20 @@ class ConfigTests(RepoCase):
         self.cli("config", "--scope", "session", "--neon-effort", "low")
 
         self.assertEqual(neon.load_config(self.repo)["neon_effort"], "low")
+
+    def test_carbon_effort_is_a_setting_of_its_own(self):
+        self.assertEqual(neon.load_config(self.repo)["carbon_effort"], "high")
+
+        self.cli("config", "--scope", "session", "--carbon-effort", "medium")
+
+        cfg = neon.load_config(self.repo)
+        self.assertEqual((cfg["carbon_effort"], cfg["neon_effort"]), ("medium", "xhigh"))
+
+    def test_carbon_effort_carbon_does_not_offer_is_refused(self):
+        self.write(".neon/config.json", json.dumps({"carbon_effort": "xhigh"}))
+
+        with self.assertRaises(neon.PrereqError):
+            neon.load_config(self.repo)
 
     def test_session_setting_expires(self):
         self.cli("config", "--scope", "session", "--neon-effort", "low")
@@ -1187,6 +1250,38 @@ class WorktreeTests(RepoCase):
         self.assertFalse(worktree.exists())
         self.assertEqual((self.repo / "src/a.py").read_text(encoding="utf-8"), "value = 1\n")
 
+    def test_isolated_run_works_when_the_rules_file_is_tracked(self):
+        # A tracked GEMINI.md is overwritten in the fresh checkout with an older
+        # mtime; git then refused `stash create` (exit 1, no message) until the
+        # index was refreshed.
+        self.git("add", "-f", "GEMINI.md")
+        self.git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "track the rules file")
+        old = time.time() - 86400
+        os.utime(self.repo / "GEMINI.md", (old, old))
+
+        code, printed, _ = self.isolated_run()
+
+        self.assertEqual(code, neon.EXIT_OK, self.result_of(printed).get("error"))
+        self.assertEqual(printed["changed_files"], ["src/a.py"])
+
+    def test_a_failed_isolated_run_removes_the_worktree_it_created(self):
+        with mock.patch.object(neon, "take_snapshot", side_effect=RuntimeError("boom")):
+            code, printed, _ = self.isolated_run()
+
+        self.assertEqual(code, neon.EXIT_ERR)
+        worktrees = self.repo / ".neon" / "worktrees"
+        self.assertEqual(list(worktrees.iterdir()) if worktrees.exists() else [], [])
+        self.assertEqual(self.git("worktree", "list", "--porcelain").count("worktree "), 1)
+
+    def test_a_failed_fallback_start_removes_the_worktree_it_created(self):
+        with mock.patch.object(neon, "take_snapshot", side_effect=RuntimeError("boom")):
+            code, _, _ = self.cli("fallback-start", "--task", str(self.brief()), "--worktree")
+
+        self.assertEqual(code, neon.EXIT_ERR)
+        worktrees = self.repo / ".neon" / "worktrees"
+        self.assertEqual(list(worktrees.iterdir()) if worktrees.exists() else [], [])
+        self.assertEqual(self.git("worktree", "list", "--porcelain").count("worktree "), 1)
+
     def test_fix_round_continues_in_the_same_worktree(self):
         seen = []
         self.isolated_run(seen=seen)
@@ -1282,6 +1377,162 @@ class OutsideWatchTests(RepoCase):
 
         self.assertEqual(res["guards"]["outside_changed"], [])
         self.assertFalse(res["guards"]["violation"])
+
+
+class AddDirTests(RepoCase):
+    """agy runs each command where only the workspace is visible: an interpreter
+    outside it (a Python environment kept elsewhere, say) is 'No such file or
+    directory' unless its folder is added with --add-dir."""
+
+    def setUp(self):
+        super().setUp()
+        self.env = self.tmp / "envs" / "py"
+        (self.env / "bin").mkdir(parents=True)
+        (self.env / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+        site = self.env / "lib" / "python3.12" / "site-packages" / "pkg"
+        site.mkdir(parents=True)
+        (site / "mod.py").write_text("x = 1\n", encoding="utf-8")
+
+    def user_config(self, dirs):
+        neon.USER_CONFIG_PATH.write_text(json.dumps({"agy_add_dirs": dirs}), encoding="utf-8")
+
+    def project_config(self, dirs):
+        self.write(".neon/config.json", json.dumps({"agy_add_dirs": dirs}))
+
+    def command_of_run(self):
+        seen = {}
+
+        def writer(cmd, cwd, timeout):
+            seen["cmd"] = list(cmd)
+            seen["prompt"] = (Path(cmd[cmd.index("--log-file") + 1]).parent
+                              / "prompt.md").read_text(encoding="utf-8")
+            return 0, agy_reply(), "", False
+
+        code, printed, _ = self.cli("run", "--task", str(self.brief()), writer=writer)
+        return code, printed, seen
+
+    def added(self, cmd):
+        return [cmd[i + 1] for i, word in enumerate(cmd) if word == "--add-dir"]
+
+    def test_folder_from_the_user_config_is_added_to_the_workspace(self):
+        self.user_config([str(self.env)])
+
+        code, _, seen = self.command_of_run()
+
+        self.assertEqual(code, neon.EXIT_OK)
+        self.assertEqual(self.added(seen["cmd"]), [str(self.env)])
+
+    def test_prompt_names_the_added_folders(self):
+        self.user_config([str(self.env)])
+
+        _, _, seen = self.command_of_run()
+
+        self.assertIn(str(self.env), seen["prompt"])
+
+    def test_no_folder_is_added_by_default(self):
+        _, _, seen = self.command_of_run()
+
+        self.assertEqual(self.added(seen["cmd"]), [])
+
+    def test_project_config_adds_its_own_folders(self):
+        # The folder belongs to the project (its environment), so the project's
+        # own config names it and the skill's files stay free of local paths.
+        self.project_config([str(self.env)])
+
+        code, _, seen = self.command_of_run()
+
+        self.assertEqual(code, neon.EXIT_OK)
+        self.assertEqual(self.added(seen["cmd"]), [str(self.env)])
+
+    def test_project_and_user_folders_are_both_added(self):
+        other = self.tmp / "data"
+        other.mkdir()
+        self.user_config([str(other)])
+        self.project_config([str(self.env)])
+
+        _, _, seen = self.command_of_run()
+
+        self.assertEqual(self.added(seen["cmd"]), [str(other), str(self.env)])
+
+    def test_session_override_cannot_add_a_folder(self):
+        self.write(".neon/session.json", json.dumps(
+            {"set_at": time.time(), "values": {"agy_add_dirs": [str(self.env)]}}))
+
+        _, _, seen = self.command_of_run()
+
+        self.assertEqual(self.added(seen["cmd"]), [])
+
+    def test_a_run_that_adds_a_folder_to_the_project_config_is_flagged(self):
+        # .neon/config.json is within the writer's reach; it is a protected
+        # file, so a writer that adds a folder for the next run is caught.
+        self.project_config([str(self.env)])
+        run_dir = self.snapshot("r1")
+        self.project_config([str(self.env), str(self.tmp)])
+
+        res = neon.collect_changes(self.repo, run_dir, run_dir.name, ["src/"])
+
+        self.assertIn(".neon/config.json", res["guards"]["protected_changed"])
+        self.assertTrue(res["guards"]["violation"])
+
+    def test_folder_that_is_not_an_absolute_path_is_refused(self):
+        for bad in ("envs/py", "", 7, None):
+            with self.subTest(folder=bad):
+                self.user_config([bad])
+                with self.assertRaises(neon.PrereqError):
+                    neon.load_config(self.repo)
+
+    def test_missing_folder_stops_the_run_before_the_writer_starts(self):
+        self.user_config([str(self.tmp / "gone")])
+        writer = mock.Mock()
+
+        code, printed, _ = self.cli("run", "--task", str(self.brief()), writer=writer)
+
+        self.assertEqual(code, neon.EXIT_PREREQ)
+        self.assertIn("gone", printed.get("error", ""))
+        writer.assert_not_called()
+
+    def collect(self, run_dir):
+        return neon.collect_changes(self.repo, run_dir, run_dir.name, ["src/"])
+
+    def test_write_into_an_added_folder_is_a_violation(self):
+        self.user_config([str(self.env)])
+        run_dir = self.snapshot("r1")
+        (self.env / "lib" / "python3.12" / "site-packages" / "pkg" / "mod.py").write_text(
+            "x = 2\n", encoding="utf-8")
+        (self.env / "bin" / "tool").write_text("new\n", encoding="utf-8")
+
+        res = self.collect(run_dir)
+
+        changed = res["guards"]["outside_changed"]
+        self.assertTrue(any(str(self.env / "lib") in c for c in changed), changed)
+        self.assertTrue(any(str(self.env / "bin") in c for c in changed), changed)
+        self.assertTrue(res["guards"]["violation"])
+
+    def test_untouched_added_folder_is_no_violation(self):
+        self.user_config([str(self.env)])
+        run_dir = self.snapshot("r1")
+        # Running Python from the folder may write bytecode caches there.
+        cache = self.env / "lib" / "python3.12" / "site-packages" / "pkg" / "__pycache__"
+        cache.mkdir()
+        (cache / "mod.cpython-312.pyc").write_bytes(b"\0")
+
+        res = self.collect(run_dir)
+
+        self.assertEqual(res["guards"]["outside_changed"], [])
+        self.assertFalse(res["guards"]["violation"])
+
+    def test_snapshot_of_a_large_added_folder_stays_small(self):
+        # A Python environment can hold some 100 000 files; the run record keeps
+        # a digest per package folder, not a line per file.
+        site = self.env / "lib" / "python3.12" / "site-packages" / "pkg"
+        for i in range(300):
+            (site / f"m{i}.py").write_text("x\n", encoding="utf-8")
+        self.user_config([str(self.env)])
+
+        run_dir = self.snapshot("r1")
+
+        snap = json.loads((run_dir / "snapshot.json").read_text(encoding="utf-8"))
+        self.assertLess(len([k for k in snap["outside"] if str(self.env) in k]), 10)
 
 
 # ------------------------------------------------------- agy conversations

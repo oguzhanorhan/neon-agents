@@ -34,7 +34,7 @@ domain's specification.
 | | Needed for |
 |---|---|
 | [Claude Code](https://claude.com/claude-code) | everything |
-| [Antigravity CLI](https://antigravity.google/docs/cli/install) (`agy`), signed in | Neon and agy's Sonnet as writers |
+| [Antigravity CLI](https://antigravity.google/docs/cli/install) (`agy`), signed in | Neon, Carbon and agy's Sonnet as writers |
 | Python 3.10+ and git | `scripts/neon.py` (standard library only) |
 | [uv](https://docs.astral.sh/uv/) | only for literature mode (`--lit`) |
 | `OPENALEX_API_KEY` in `~/.env` | optional; more reliable paper downloads |
@@ -85,13 +85,18 @@ In Claude Code, describe the work and ask for Neon. For example:
 
 Claude writes the brief, dispatches it, reviews the result and reports back.
 
-**Effort.** Neon and the Claude Code subagent default to `xhigh`; agy's Sonnet
-to `high`, its maximum. Neon takes `low`, `medium`, `high` or `xhigh`.
+**Effort.** Neon and the Claude Code subagent default to `xhigh`; Carbon and
+agy's Sonnet to `high`, their maximum. Neon takes `low`, `medium`, `high` or
+`xhigh`.
+
+**Carbon.** Gemini 4 Carbon writes when asked (`run --writer carbon`), with the
+same guards and result format, at `low`, `medium` or `high`. It uses Neon's
+Gemini quota, so it is an alternative writer, not a fallback.
 
 | Say | Effect |
 |---|---|
 | `effort=high` | both writers use `high` for this session |
-| `neon=medium` or `sonnet=high` | only that writer changes |
+| `neon=medium`, `carbon=low` or `sonnet=high` | only that writer changes |
 | "for this project" | Claude runs `neon.py config --scope project --neon-effort high` |
 | "make it permanent" | Claude runs `neon.py config --neon-effort high --sonnet-effort high` |
 
@@ -171,8 +176,8 @@ Claude runs these for you. They are listed here for reference and debugging.
 ```bash
 N="python3 ~/.claude/skills/neon-agents/scripts/neon.py"
 $N init                                    # prepare the current project
-$N quota [--writer sonnet] [--lit]         # exit 75 = do not use that writer
-$N run --task .neon/tasks/T.md [--effort high] [--lit] [--writer sonnet] [--sandbox]
+$N quota [--writer carbon|sonnet] [--lit]  # exit 75 = do not use that writer
+$N run --task .neon/tasks/T.md [--effort high] [--lit] [--writer carbon|sonnet] [--sandbox]
 $N run --resume <conversation_id> --message-file fix.md   # scope, model, worktree: that conversation's last run
 $N run --task .neon/tasks/T.md --plan      # read-only planning round, no edits
 $N run --task .neon/tasks/T.md --worktree  # isolated: the change stays in .neon/worktrees/<run_id>
@@ -222,14 +227,17 @@ values are refused with exit code 78. A layer can add to `protected_paths` and
 and the session layer only carries efforts, thresholds, the timeout and the
 concurrency limit. Network access is never granted from inside the project:
 `lit_allow_hosts` there is ignored, and so are `read_url` and `execute_url`
-rules in `.neon/agy-settings.json`.
+rules in `.neon/agy-settings.json`. Folders for the writer's commands
+(`agy_add_dirs`) come from the project's `.neon/config.json` or the skill's
+files, never from the session layer.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `neon_effort` | `xhigh` | `low`, `medium`, `high` or `xhigh` |
+| `carbon_effort` | `high` | effort of Carbon (`low`, `medium`, `high`) |
 | `sonnet_effort` | `xhigh` | effort of the Claude Code Sonnet subagent |
 | `agy_sonnet_effort` | `high` | effort of agy's Sonnet (`low`, `medium`, `high`) |
-| `neon_model_prefix` / `agy_sonnet_model_prefix` | `gemini-4-neon-` / `claude-sonnet-5-5-` | model name = prefix + effort; change these when agy renames a model |
+| `neon_model_prefix` / `carbon_model_prefix` / `agy_sonnet_model_prefix` | `gemini-4-neon-` / `gemini-4-carbon-` / `claude-sonnet-5-5-` | model name = prefix + effort; change these when agy renames a model |
 | `neon_5h_min_remaining` | `0.05` | below this 5-hour fraction, fall back |
 | `neon_5h_min_remaining_lit` | `0.15` | the same threshold for `--lit` runs |
 | `neon_weekly_min_remaining` | `0.02` | below this weekly fraction, fall back |
@@ -247,6 +255,7 @@ rules in `.neon/agy-settings.json`.
 | `isolate_runs` | `false` | run every new task in its own worktree |
 | `watch_paths` | `[]` | folders outside the repository to compare before and after a run |
 | `watch_max_files` | `5000` | cap per watched folder |
+| `agy_add_dirs` | `[]` | absolute paths of folders outside the repository the writer's commands need (the project's Python environment, for one); passed with `--add-dir` and watched by folder digest; set it in the project's `.neon/config.json`, where the project's own paths belong |
 | `lit_own_uv_cache` | `true` | a `--lit` run gives uv a cache in its run folder and removes it afterwards (agy's sandbox cannot write to uv's own cache); `false` leaves uv alone |
 | `lit_allow_hosts` | `pypi.org`, `files.pythonhosted.org`, `arxiv.org`, `export.arxiv.org`, `api.openalex.org` | hosts a `--lit` run may read through agy's sandbox proxy; plain host names, set only in the skill's `config.json` or `config.local.json` |
 
@@ -268,8 +277,9 @@ throwaway git repository. They run on Linux and Windows in CI
   Combining a model name with `--effort` is an error.
 - agy's Sonnet stops at `high`, so an `xhigh` fallback runs as a Claude Code
   subagent and uses your Claude plan's quota.
-- Neon shares one agy quota with the other Gemini models; agy's Claude models
-  have a separate one. That is why agy's Sonnet is a useful first fallback.
+- Neon shares one agy quota with the other Gemini models, Carbon included;
+  agy's Claude models have a separate one. That is why agy's Sonnet, not
+  Carbon, is the first fallback.
 - A literature run costs much more than a code task: about 9 % of Neon's 5-hour
   quota for two research questions, against 2 to 3 % for a small code task.
   Every result records `quota_used`, so you can measure your own.
