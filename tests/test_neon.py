@@ -613,6 +613,18 @@ class RunCommandTests(RepoCase):
         self.assertAlmostEqual(used["five_hour"], 0.05)
         self.assertAlmostEqual(used["weekly"], 0.01)
 
+    def test_quota_that_rose_during_the_run_is_not_reported_as_negative_use(self):
+        # The weekly window rolled on while the run was active: more is left than before.
+        after = {"ok": True, "five_hour": {"remaining": 0.75}, "weekly": {"remaining": 0.65}}
+
+        code, printed, _ = self.cli("run", "--task", str(self.brief()),
+                                    writer=self.editing({"src/a.py": "value = 2\n"}),
+                                    quota=[QUOTA_OK, after])
+
+        used = self.result_of(printed)["quota_used"]
+        self.assertAlmostEqual(used["five_hour"], 0.05)
+        self.assertIsNone(used["weekly"])
+
     def test_unreadable_quota_lets_the_run_start_with_a_warning(self):
         unknown = {"ok": None, "five_hour": None, "weekly": None, "error": "agy usage failed"}
 

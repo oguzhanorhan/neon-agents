@@ -1771,7 +1771,10 @@ def cmd_run(a) -> int:
             then, now = quota_figures(quota_before), quota_figures(quota_after)
             result["quota_before"], result["quota_after"] = then, now
             if all(isinstance(v, (int, float)) for v in (*then.values(), *now.values())):
-                result["quota_used"] = {k: round(then[k] - now[k], 4) for k in then}
+                # More left than before means the window rolled on during the run:
+                # the difference says nothing about what the run spent.
+                result["quota_used"] = {
+                    k: round(then[k] - now[k], 4) if then[k] >= now[k] else None for k in then}
         if status == "NEON_QUOTA":
             # A quota-looking message is only a hint; agy usage has the figures.
             result["quota"] = quota_after

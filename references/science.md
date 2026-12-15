@@ -65,6 +65,20 @@ Central, Unpaywall (`api.unpaywall.org`) or a publisher needs its host
 allowed. The two file stores are not in the defaults on purpose: each name
 covers every bucket of that provider, not only the papers.
 
+Measured with an open-access journal paper that has no arXiv version (Neon at
+`low`, about 45 seconds a run):
+
+| `lit_allow_hosts` adds | Result |
+|---|---|
+| nothing | no paper; the run still ends `OK`, `lit_changes` is empty and `network_refused` names six hosts (the PubMed Central store, the publisher, `doi.org` and three landing pages) |
+| `pmc-oa-opendata.s3.amazonaws.com` | the PDF arrives from PubMed Central's open-access set, with its license in `logs.json`; nothing refused |
+| the publisher's host only | the PDF arrives from the publisher; the PubMed Central store is listed as refused |
+
+One host is enough, then: the publisher's for a single paper, the PubMed
+Central store when a brief needs several open-access journal papers. The
+landing-page hosts in `network_refused` are `paper-finder`'s last resort and
+need no rule.
+
 A paper on another host (a publisher's open-access PDF) needs that host added
 to `lit_allow_hosts` in the skill's `config.local.json`, as a plain host name.
 Only the skill's own config files can open a host: `.neon/config.json`, the

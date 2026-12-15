@@ -39,6 +39,8 @@
   existing briefs and `.neon/session.json` are protected files, project and
   session config can extend the protected lists but not shorten them, and the
   baseline of a run is held in memory.
+- `quota_used` is `null` for a window in which more quota was left after the
+  run than before it (the window rolled on), where it used to be negative.
 
 ## 0.2.0
 
