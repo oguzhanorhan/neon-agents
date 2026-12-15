@@ -5,8 +5,28 @@ whose Scope does not overlap any other running brief. Write it so a writer with
 no access to this conversation can finish the task: everything it needs is in
 the brief, in GEMINI.md, or in files the brief names.
 
-`neon.py` reads the bullets under `## Scope` as the allowed paths (exact paths,
-`dir/` prefixes or fnmatch globs) and flags any other changed file.
+## How `neon.py` reads a brief
+
+- **Scope**: every bullet under `## Scope` is one allowed path. Put it in
+  backticks (a backticked path may contain spaces); text after the backticks is
+  a free comment. A path is an exact file, a folder (`src/pkg/` or `src/pkg`),
+  or a glob: `*` and `?` stay inside one folder, `**` crosses folders
+  (`src/**/*.py`). A bullet that says `none` or `n/a` is ignored. A brief with
+  no Scope entry is refused (exit 78) unless `--no-scope` is passed.
+- **Acceptance**: a bullet that *starts* with a command in backticks is run by
+  `neon.py verify` from the project root, and must exit 0. Other bullets are
+  for the reviewer. Write commands that work in the project's shell, and never
+  put a command there you would not run yourself.
+- Everything else is prose for the writer.
+
+## Sizing
+
+One brief should fit one writer run: a change a reviewer can read in one diff,
+roughly up to a few hundred changed lines, finishing well inside the timeout
+(default 60 minutes). Split when the Scope lists unrelated modules, when the
+Acceptance list mixes independent behaviours, or after a TIMEOUT. When brief B
+needs A's result, dispatch B only after A is accepted; when both edit the same
+file, they are one brief or two sequential ones, never two parallel ones.
 
 ```markdown
 # <task-id>: <one-line goal>
@@ -21,9 +41,11 @@ the brief, in GEMINI.md, or in files the brief names.
 
 ## Physics
 <Equations with symbols defined, conventions, units, validity range, the
-limiting case to test against, and sources (DOI or arXiv id). Write "n/a" for
-pure refactors. When this comes from a literature run, paste the vetted
-equations and citations here.>
+limiting case to test against, and sources (DOI or arXiv id). When this comes
+from a literature run, paste the vetted equations and citations here. For a
+pure refactor write "n/a". In another domain, rename this section and give the
+equivalent specification: the algorithm and its reference, the protocol or
+file-format section, the data schema.>
 
 ## Scope
 - `src/<package>/<file>.py`
@@ -31,8 +53,8 @@ equations and citations here.>
 
 ## Acceptance
 - `python -m pytest -q tests/test_<file>.py` passes
+- `ruff check src/<package>/<file>.py tests/test_<file>.py` is clean
 - New test `test_<name>` pins <behaviour or analytic limit>
-- `ruff check` is clean on the changed files
 
 ## Out of scope
 <Tempting changes the writer must not make.>
@@ -64,3 +86,7 @@ Acceptance with the questions to answer, for example:
 4. **Downloaded papers**: paths under `.neon/lit/papers/`.
 5. **Caveats**: conflicting sources, assumptions, what could not be verified.
 ```
+
+git ignores `.neon/`, so the scope guard cannot see what a literature run
+wrote there. `neon.py` lists those files separately as `lit_changes` in the
+result; check that list against the report's *Downloaded papers*.
