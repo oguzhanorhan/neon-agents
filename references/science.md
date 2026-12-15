@@ -19,10 +19,21 @@ Not relevant here: biorxiv, europepmc, pubmed, clinical-trials, openfda,
 uberon, ncbi-taxonomy, predictingthepast, the viewer skills (interactive) and
 `workflow-skill-creator`.
 
-Which of these exist depends on the installed plugin version: agy 1.5.30 on
-Windows had the two search skills but neither `paper-finder` nor
-`paper-processing`. The writer reports a missing skill; the arXiv skill's own
-`download_paper.py` covers arXiv papers.
+Which of these exist depends on the version of the scientific-literature
+plugin, not on agy itself: 1.0.2 has the search skills only, and
+`paper-finder`, `paper-processing` and `citation-checker` arrive with 1.1.0.
+`agy plugin list --json` shows the version and the skill names;
+`agy plugin install scientific-literature@antigravity-plugins-official`
+installs the current one (ask the user first, it changes their agy setup).
+With an older plugin the writer reports the missing skill, and the arXiv
+skill's own `download_paper.py` covers arXiv papers.
+
+Measured with plugin 1.1.0 and Neon at `low`: `paper-finder` downloaded an
+arXiv paper by id and a journal paper by DOI, and `paper-processing` turned
+the PDF into `main.txt`, one PNG per page and `paper_manifest.json` next to
+it. Both runs stayed under 1 % of the 5-hour quota. `paper-finder` writes each
+paper to a folder of its own (`.neon/lit/papers/<id>/main.pdf`) and records in
+`logs.json` which sources it tried.
 
 agy runs the writer's commands in a sandbox: they cannot write outside the
 project, and a proxy refuses every HTTP request that no rule allows. A `--lit`
@@ -43,6 +54,17 @@ does); a browser-like `User-Agent` header gets past that. `network_refused`
 tells the two apart: it names the host when the sandbox refused it and stays
 empty when the 403 came from the server.
 
+`paper-finder` tries several sources in turn, and with the default hosts only
+some of them are reachable. It resolves a DOI through OpenAlex, then tries
+PubMed Central's file store (`pmc-oa-opendata.s3.amazonaws.com`) and arXiv's
+Google Cloud bucket (`storage.googleapis.com`), which the sandbox refuses, and
+finally `export.arxiv.org`, which works. A paper that has an arXiv version
+therefore arrives with the defaults, and `network_refused` names the two
+refused hosts although nothing is missing. A paper that exists only at PubMed
+Central, Unpaywall (`api.unpaywall.org`) or a publisher needs its host
+allowed. The two file stores are not in the defaults on purpose: each name
+covers every bucket of that provider, not only the papers.
+
 A paper on another host (a publisher's open-access PDF) needs that host added
 to `lit_allow_hosts` in the skill's `config.local.json`, as a plain host name.
 Only the skill's own config files can open a host: `.neon/config.json`, the
@@ -53,7 +75,9 @@ without its papers.
 
 Prerequisites: `uv` on PATH (`neon.py run --lit` refuses to start without it).
 An `OPENALEX_API_KEY` in `~/.env` is optional; without it OpenAlex uses a shared
-budget and some PDF downloads fail. The skills write license and terms notes to
+budget and some PDF downloads fail. A `USER_EMAIL` there is optional too, and
+`paper-finder` sends it to OpenAlex, Unpaywall and NCBI when it is set: leave
+it out unless the user wants that. The skills write license and terms notes to
 `.licenses/` and papers to `.neon/lit/papers/`; both are excluded from git by
 `neon.py init`.
 
