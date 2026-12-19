@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.4.0 (unreleased)
+
+- **Command hook.** agy asks `neon.py hook` before every shell command of a
+  writer, and a command the deny list names is refused before it runs
+  (`blocked_commands`). The hook sits in the run folder and is passed with
+  `--add-dir`; nothing is written into the project. `hook_warning` says when agy
+  never asked it, `hook_changed` is a violation, and the checks after the run
+  stay as they were (`command_hook: false` switches the hook off).
+- `doctor` checks the config, agy and its version, the models, the quota, uv, the
+  project and runs left open, without spending quota. `doctor --probe` asks a
+  real writer for one `git add` and says whether the hook stopped it.
+- Every result records `agy_version`; `agy_note` says when agy changed since the
+  last run.
+- `check` reads one or more briefs as a run would: Scope, protected and outside
+  paths, left-over placeholders, Acceptance commands and their programs, and
+  files shared between briefs or with an active run.
+- `run` refuses a brief whose Scope shares files with an active run
+  (`SCOPE_OVERLAP`, exit 79) unless it runs with `--worktree`, `--plan` or
+  `--force`.
+- `run --verify` (and `verify_after_run`) runs the Acceptance commands after a
+  clean run; a failing one is `VERIFY_FAILED`, exit 80. The commands are read
+  before the writer starts.
+- `run --writer auto` uses Neon, or agy's Sonnet when Neon is out of quota
+  (`writer_note`). `default_writer` and `config --writer` set the default.
+- Writers are configurable (`writers`): Opus 5.5, and Helium and Hydrogen as
+  experimental ones, are shipped. Project files cannot add a writer.
+- `review` asks another model for a read-only second opinion on a task's whole
+  diff and returns a verdict and findings (`review_writer`, `review_effort`).
+- New guard `records_changed`: a run that rewrites an earlier run's record, or
+  forges one in its own conversation, is a violation. Later rounds read their
+  Scope, and `verify` its commands, from those records.
+- The `*_model_prefix` keys in a project's `.neon/config.json` are ignored now
+  (set them in the skill's `config.local.json`), and a project can raise
+  `watch_max_files` but not lower it.
+- `stats` shows runs, time, quota and acceptance per writer and effort.
+- `init` writes `.neon/GEMINI.draft.md` with the project's test and lint commands
+  when there is no `GEMINI.md`.
+- Notes on agy re-measured on 1.6.1: curl now works in the sandbox for an allowed
+  host; deny rules still stop nothing; plan mode is still unusable headless.
+- SKILL.md is shorter; the limits of the guards and the known mistakes moved to
+  `references/guards.md` and `references/troubleshooting.md`.
+
 ## 0.3.0 (unreleased)
 
 - `run --worktree` (and `isolate_runs`): the writer works in its own git
