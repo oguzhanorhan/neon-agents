@@ -16,12 +16,19 @@ the brief, in GEMINI.md, or in files the brief names.
 - **Acceptance**: a bullet that *starts* with a command in backticks is run by
   `neon.py verify` from the project root, and must exit 0. Other bullets are
   for the reviewer. Write commands that work in the project's shell, and never
-  put a command there you would not run yourself. `verify` runs them through
+  put a command there you would not run yourself: `run --verify` executes them
+  right after the writer stops. They run through
   the system shell without an activated environment, so name the project's
   interpreter by its absolute path (`/opt/envs/proj/bin/python -m pytest ...`);
   if that folder is outside the repository, it must be in `agy_add_dirs` for
   the writer's own commands to reach it.
 - Everything else is prose for the writer.
+
+`neon.py check --task <brief>` reads the brief the same way and costs no quota.
+It fails on a missing Scope, a placeholder left in it, and paths outside the
+repository or on the protected list; it warns about a Scope folder that does not
+exist, an Acceptance section without commands, a program it cannot find, and
+files shared with another brief or an active run.
 
 ## Sizing
 

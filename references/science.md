@@ -46,9 +46,9 @@ run therefore gets two things from `neon.py`:
   Python package index, arXiv and OpenAlex).
 
 Inside the sandbox only some HTTP clients work: Python run through `uv run`
-(the skills' scripts) gets through to an allowed host, while curl and
-`Invoke-WebRequest` fail with a certificate error whether the host is allowed
-or not. The `--lit` prompt tells the writer so. Some servers also refuse
+(the skills' scripts) and, since agy 1.6.1, curl get through to an allowed
+host, while `Invoke-WebRequest` fails with a certificate error whether the host
+is allowed or not. The `--lit` prompt tells the writer so. Some servers also refuse
 Python's default client name with a 403 of their own (NIST's constants table
 does); a browser-like `User-Agent` header gets past that. `network_refused`
 tells the two apart: it names the host when the sandbox refused it and stays
