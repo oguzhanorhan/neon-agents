@@ -1878,6 +1878,13 @@ def forbidden_commands(commands_run: list[dict], deny: list[str]) -> list[str]:
     return hits
 
 
+def file_digest(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 def write_command_hook(run_dir: Path, deny: list[str]) -> tuple[Path, dict[str, str | None]]:
     """A folder that makes agy ask `neon.py hook` before every shell command.
 
@@ -1888,7 +1895,8 @@ def write_command_hook(run_dir: Path, deny: list[str]) -> tuple[Path, dict[str, 
     (folder / ".agents").mkdir(parents=True)
     rules, spec = folder / "deny.json", folder / ".agents" / "hooks.json"
     write_text(rules, json.dumps(deny, indent=2))
-    argv = [sys.executable, "-I", str(Path(__file__).resolve()), "hook", "--rules", str(rules)]
+    argv = [sys.executable, "-I", str(Path(__file__).resolve()), "hook", "--rules", str(rules),
+            "--sha256", file_digest(rules)]
     line = " ".join(f'"{word}"' for word in argv) if os.name == "nt" else shlex.join(argv)
     write_text(spec, json.dumps({"neon-agents": {"PreToolUse": [
         {"matcher": "run_command",
@@ -1900,8 +1908,16 @@ def cmd_hook(a) -> int:
     """Answer agy's PreToolUse question for one shell command.
 
     agy lets the call through when a hook fails, so this is a brake, not a wall:
-    the guards and `forbidden_commands` still look at what really happened.
+    the guards and `forbidden_commands` still look at what really happened. The
+    rules are within the writer's reach, so their digest is in the command line,
+    and once they no longer match it no command passes. (hooks.json, which holds
+    that line, is in reach too: `hook_changed` reports an edit after the run.)
     """
+    if file_digest(Path(a.rules)) != a.sha256:
+        emit({"decision": "deny", "reason": (
+            "neon-agents: the command rules of this run (deny.json) were changed or removed, "
+            "so no command is allowed any more. Stop, and say so in the report.")})
+        return EXIT_OK
     answer: dict = {}
     with contextlib.suppress(Exception):
         call = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))["toolCall"]
@@ -3175,6 +3191,7 @@ def main(argv: list[str] | None = None) -> int:
 
     h = command("hook", cmd_hook)   # called by agy, not by people
     h.add_argument("--rules", required=True)
+    h.add_argument("--sha256", required=True, help="digest of the rules file as written")
 
     q = command("quota", cmd_quota)
     q.add_argument("--writer", default="neon",

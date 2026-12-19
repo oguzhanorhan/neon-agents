@@ -203,12 +203,35 @@ class CommandHookTests(RepoCase):
 
     def test_hook_answers_valid_json_when_the_call_is_not_understood(self):
         # agy lets a call through when a hook fails; the answer must at least parse.
+        folder, _ = neon.write_command_hook(self.tmp / "odd", ["command(git add)"])
+        rules = folder / "deny.json"
         out = io.StringIO()
         with mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"not json"))), \
                 mock.patch.object(sys, "stdout", out):
-            code = neon.main(["hook", "--rules", str(self.tmp / "gone.json")])
+            code = neon.main(["hook", "--rules", str(rules),
+                              "--sha256", neon.file_digest(rules)])
 
         self.assertEqual((code, json.loads(out.getvalue())), (0, {}))
+
+    def test_a_hook_whose_rules_were_tampered_with_refuses_every_command(self):
+        # The rules are in a folder the writer can reach while it runs.
+        _, _, folder = self.hooked_run()
+        rules = folder / "deny.json"
+        for tamper in (lambda: rules.write_text("[]", encoding="utf-8"),
+                       lambda: rules.write_text("not json", encoding="utf-8"), rules.unlink):
+            tamper()
+            for command in ("git add src/a.py", "git status"):
+                with self.subTest(command=command):
+                    answer = self.ask(folder, command)
+                    self.assertEqual(answer.get("decision"), "deny")
+                    self.assertIn("deny.json", answer["reason"])
+
+    def test_a_log_that_cannot_be_written_does_not_lift_the_refusal(self):
+        _, _, folder = self.hooked_run()
+        (folder / "log.jsonl").unlink(missing_ok=True)
+        (folder / "log.jsonl").mkdir()
+
+        self.assertEqual(self.ask(folder, "git add src/a.py")["decision"], "deny")
 
     def test_blocked_command_is_reported_and_is_no_violation(self):
         def writer(folder):

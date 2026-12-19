@@ -28,7 +28,10 @@ a program behind a path, inside `$(...)` or a script block, or handed to another
 shell (`cmd /c`, `powershell -Command`, `bash -c`) is recognised; an alias the
 list does not name, a script or an encoded command is not. `hook_warning` means
 that the writer ran commands and the hook was never asked. `hook_changed` means
-that the hook's files were edited during the run.
+that the hook's files were edited during the run. If the rules (`deny.json`) no
+longer match the digest in the hook's command line, the hook refuses every
+command. Its definition, `hooks.json`, is within the writer's reach as well; an
+edit there is reported only after the run.
 
 ## What the guards cannot see
 
