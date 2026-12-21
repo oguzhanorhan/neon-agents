@@ -6,6 +6,27 @@
   "neon_model_prefix": "gemini-4-neon-",
   "carbon_model_prefix": "gemini-4-carbon-",
   "agy_sonnet_model_prefix": "claude-sonnet-5-5-",
+  "default_writer": "neon",
+  "writers": {
+    "opus": {
+      "model_prefix": "claude-opus-5-5-",
+      "efforts": ["low", "medium", "high"],
+      "effort": "high",
+      "quota": "claude"
+    },
+    "helium": {
+      "model_prefix": "gemini-helium-",
+      "efforts": ["low", "medium", "high", "xhigh"],
+      "effort": "high",
+      "quota": "gemini"
+    },
+    "hydrogen": {
+      "model_prefix": "gemini-4-hydrogen-",
+      "efforts": ["low", "medium", "high", "xhigh"],
+      "effort": "high",
+      "quota": "gemini"
+    }
+  },
   "neon_5h_min_remaining": 0.05,
   "neon_5h_min_remaining_lit": 0.15,
   "neon_weekly_min_remaining": 0.02,

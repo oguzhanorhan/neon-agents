@@ -1412,7 +1412,9 @@ class AddDirTests(RepoCase):
         return code, printed, seen
 
     def added(self, cmd):
-        return [cmd[i + 1] for i, word in enumerate(cmd) if word == "--add-dir"]
+        """The folders passed with --add-dir, without the run's own command hook."""
+        folders = [cmd[i + 1] for i, word in enumerate(cmd) if word == "--add-dir"]
+        return [f for f in folders if not (Path(f) / ".agents" / "hooks.json").exists()]
 
     def test_folder_from_the_user_config_is_added_to_the_workspace(self):
         self.user_config([str(self.env)])

@@ -3,16 +3,17 @@
 
 Runs a writer brief on Gemini 4 Neon through the Antigravity CLI (``agy``)
 and gives the orchestrator a machine-readable result: quota pre-check,
-hard deny rules for git writes and deletions, detection of silently denied
+a command hook against git writes and deletions, detection of silently denied
 tools, a per-run change set with scope, git-state and protected-file guards,
 and conversation resume for review rounds. The same guards wrap the two
 fallback writers: agy's Sonnet and a Claude Code Sonnet subagent.
 
 Subcommands
   init             prepare the project (.neon/ dirs, local-only git excludes)
+  doctor           check agy, its models, quota, config and project (--probe: the command hook)
   quota            writer quota; exit 75 when the writer must not be used
   config           show or change settings (user, project or session scope)
-  run              dispatch a brief to Neon or agy's Sonnet, or resume a conversation
+  run              dispatch a brief to Neon or another agy writer, or resume a conversation
                    (--plan: planning round, any change is a violation; --worktree: isolated checkout;
                    --structured-report: a JSON report checked against the diff)
   apply            copy the change of an isolated run into the working tree
@@ -21,17 +22,22 @@ Subcommands
   mark             record the review decision for a run (accepted / rejected)
   diff             one diff for a task across all its rounds
   verify           run the brief's Acceptance commands and record the output
+  check            read briefs the way a run would: scope, commands, overlaps (no quota)
+  review           a second opinion on a run's change from another model (read-only)
+  stats            quota, time and acceptance per writer and effort
   revert           put the files a run changed back to their state before it
   clean            delete old run folders
   fallback-start   snapshot + prompt for a Claude Code Sonnet fallback writer
   collect          report what that fallback writer changed
+  hook             called by agy before each shell command of a writer
   snapshot, fallback-prompt   the two halves of fallback-start (older form)
 
 Exit codes
   0 ok | 1 error | 75 writer quota exhausted -> next fallback
   76 empty reply (tools denied in headless mode) | 77 guard violation
   78 missing prerequisite (GEMINI.md, agy, uv, a commit, a brief without Scope,
-     invalid config) | 79 too many agy runs active | 124 timeout
+     invalid config) | 79 too many agy runs active, or a Scope another run holds
+  80 the run is clean but an Acceptance command failed (run --verify) | 124 timeout
 
 All text files are read and written as UTF-8, whatever the system locale.
 Tests: python -m unittest discover -s tests
@@ -48,13 +54,17 @@ import re
 import shlex
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = SKILL_DIR / "config.json"             # shipped defaults, tracked in git
@@ -63,30 +73,52 @@ BASE_SETTINGS = SKILL_DIR / "agy-settings.json"
 
 EXIT_OK, EXIT_ERR = 0, 1
 EXIT_QUOTA, EXIT_EMPTY, EXIT_GUARD = 75, 76, 77
-EXIT_PREREQ, EXIT_BUSY, EXIT_TIMEOUT = 78, 79, 124
+EXIT_PREREQ, EXIT_BUSY, EXIT_VERIFY, EXIT_TIMEOUT = 78, 79, 80, 124
 
 NEON_EFFORTS = ("low", "medium", "high", "xhigh")
 CARBON_EFFORTS = ("low", "medium", "high")           # agy offers Carbon up to high
 AGY_SONNET_EFFORTS = ("low", "medium", "high")       # agy's Sonnet stops at high
 SONNET_EFFORTS = ("low", "medium", "high", "xhigh")  # the Claude Code subagent
 EFFORTS = NEON_EFFORTS
-# --writer value -> writer name recorded in results
-WRITER_ALIASES = {"neon": "neon", "carbon": "carbon", "sonnet": "agy-sonnet"}
-AGY_WRITERS = ("neon", "carbon", "agy-sonnet")
-# Writers in agy's Gemini quota group: when one is out of quota, so is the other.
-GEMINI_WRITERS = ("neon", "carbon")
-# Per agy writer: the efforts agy offers, and the config keys of its default
-# effort and of its model-name prefix (model = prefix + effort).
-WRITER_MODELS = {
-    "neon": (NEON_EFFORTS, "neon_effort", "neon_model_prefix"),
-    "carbon": (CARBON_EFFORTS, "carbon_effort", "carbon_model_prefix"),
-    "agy-sonnet": (AGY_SONNET_EFFORTS, "agy_sonnet_effort", "agy_sonnet_model_prefix"),
-}
-RUN_SUFFIX = {"neon": "neon", "carbon": "carbon", "agy-sonnet": "agysonnet"}
-QUOTA_STATUS = {"neon": "NEON_QUOTA", "carbon": "CARBON_QUOTA", "agy-sonnet": "SONNET_QUOTA"}
 # agy shares one quota per model group; these are the bucket ids of `agy usage --json`.
-QUOTA_BUCKETS = {"neon": ("gemini-5h", "gemini-weekly"), "carbon": ("gemini-5h", "gemini-weekly"),
-                 "agy-sonnet": ("3p-5h", "3p-weekly")}
+# When one writer of a group is out of quota, so are the others.
+QUOTA_GROUPS = {"gemini": ("gemini-5h", "gemini-weekly"), "claude": ("3p-5h", "3p-weekly")}
+
+
+class Writer(NamedTuple):
+    """A model agy can run as a writer. The model name is prefix + effort."""
+    name: str      # recorded in results
+    alias: str     # what --writer takes
+    label: str     # what messages call it
+    efforts: tuple
+    effort: str    # the default
+    prefix: str
+    group: str     # key of QUOTA_GROUPS
+
+    @property
+    def suffix(self) -> str:   # ends the run id
+        return self.name.replace("-", "")
+
+    @property
+    def quota_status(self) -> str:
+        return self.alias.upper().replace("-", "_") + "_QUOTA"
+
+
+# name, alias, label, efforts, config keys of the default effort and of the model prefix, group.
+# Further writers are entries under `writers` in the skill's config.
+BUILT_IN_WRITERS = (
+    ("neon", "neon", "Neon", NEON_EFFORTS, "neon_effort", "neon_model_prefix", "gemini"),
+    ("carbon", "carbon", "Carbon", CARBON_EFFORTS, "carbon_effort", "carbon_model_prefix",
+     "gemini"),
+    ("agy-sonnet", "sonnet", "agy's Sonnet", AGY_SONNET_EFFORTS, "agy_sonnet_effort",
+     "agy_sonnet_model_prefix", "claude"),
+)
+AUTO = "auto"   # --writer auto: Neon, or agy's Sonnet when Neon is out of quota
+WRITER_NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,19}")
+MODEL_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# The agy version the statements about its behaviour in SKILL.md and references/
+# were measured on. agy updates itself; `doctor` says when they differ.
+AGY_MEASURED = "1.6.1"
 
 DEFAULT_CONFIG = {
     "neon_effort": "xhigh",
@@ -96,6 +128,11 @@ DEFAULT_CONFIG = {
     "neon_model_prefix": "gemini-4-neon-",
     "carbon_model_prefix": "gemini-4-carbon-",
     "agy_sonnet_model_prefix": "claude-sonnet-5-5-",
+    # More agy models to write with, by name: model_prefix, efforts, effort (the
+    # default) and quota ("gemini" or "claude"). Only the skill's own config files.
+    "writers": {},
+    # Used when `run` names no --writer; "auto" is allowed.
+    "default_writer": "neon",
     "neon_5h_min_remaining": 0.05,
     "neon_weekly_min_remaining": 0.02,
     # A literature run costs several times a code task, so it needs more headroom.
@@ -109,6 +146,9 @@ DEFAULT_CONFIG = {
     # Longer prompts are handed to agy as a file reference (command-line limits).
     "max_inline_prompt_chars": 20000,
     "agy_sandbox": False,
+    # Ask scripts/neon.py before every shell command the writer runs, and refuse
+    # what the deny list names. agy's own deny rules do not stop a command.
+    "command_hook": True,
     # Files git ignores but a writer must never touch; globs relative to the root.
     # The .neon entries are what this script itself obeys: settings, the report
     # schema and the briefs, whose Acceptance commands `verify` runs.
@@ -122,6 +162,13 @@ DEFAULT_CONFIG = {
     # and the text written so far when a run is stopped; json is the older form.
     "agy_output_format": "stream-json",
     "structured_report": False,
+    # Run the brief's Acceptance commands as soon as a run ends clean (`run --verify`).
+    "verify_after_run": False,
+    # Who gives the second opinion (`review`).
+    "review_writer": "opus",
+    # Opus at low found a planted bug for 7.5 % of the 5-hour Claude quota: a
+    # review is dear, so a higher effort is something to ask for.
+    "review_effort": "low",
     # Run every new task in its own git worktree (see `run --worktree`).
     "isolate_runs": False,
     # Folders outside the repository to compare before and after a run. The
@@ -154,15 +201,19 @@ ADDITIVE_KEYS = ("protected_paths", "watch_paths", "lit_allow_hosts", "agy_add_d
 # server of the writer's choosing. (`agy_add_dirs` may come from the project:
 # its config is a protected file, so a writer that adds a folder there is
 # flagged in that same run, and every added folder is watched.)
-USER_ONLY_KEYS = ("lit_allow_hosts",)
+# The same goes for the models that may receive the code, and for the hook that
+# stops the writer's forbidden commands.
+MODEL_PREFIX_KEYS = tuple(row[5] for row in BUILT_IN_WRITERS)
+USER_ONLY_KEYS = ("lit_allow_hosts", "writers", "command_hook", *MODEL_PREFIX_KEYS)
 HOST_RE = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
-SESSION_KEYS = ("neon_effort", "carbon_effort", "sonnet_effort", "agy_sonnet_effort", "neon_5h_min_remaining",
+SESSION_KEYS = ("neon_effort", "carbon_effort", "sonnet_effort", "agy_sonnet_effort",
+                "default_writer", "neon_5h_min_remaining",
                 "neon_weekly_min_remaining", "neon_5h_min_remaining_lit", "timeout_seconds",
                 "max_concurrent_neon")
 FRACTION_KEYS = ("neon_5h_min_remaining", "neon_weekly_min_remaining",
                  "neon_5h_min_remaining_lit")
 POSITIVE_KEYS = ("timeout_seconds", "max_concurrent_neon", "fallback_active_max_seconds",
-                 "session_override_hours", "max_inline_prompt_chars")
+                 "session_override_hours", "max_inline_prompt_chars", "watch_max_files")
 EXCLUDE_MARKER = "# neon-agents: local-only orchestration files (never committed)"
 EXCLUDE_LINES = ["/GEMINI.md", "/.neon/", "/.licenses/"]
 DENIED_PATTERNS = ("auto-denied", "permission denied", "deny rule", "cannot prompt")
@@ -205,10 +256,27 @@ REPORT_SCHEMA = {
     "required": ["summary", "files_changed", "verification", "physics_and_sources",
                  "open_questions"],
 }
+REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": ["accept", "fix", "reject"]},
+        "summary": {"type": "string"},
+        "findings": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string"}, "line": {"type": "integer"},
+                "severity": {"type": "string", "enum": ["high", "medium", "low"]},
+                "problem": {"type": "string"}, "suggestion": {"type": "string"}},
+            "required": ["file", "line", "severity", "problem", "suggestion"]}},
+    },
+    "required": ["verdict", "summary", "findings"],
+}
 SUMMARY_KEYS = ("run_id", "writer", "model", "status", "exit_code", "conversation_id",
-                "seconds", "worktree", "changed_files", "attributed_to_other_runs", "guards",
+                "seconds", "review_of", "verdict", "findings", "verify", "worktree",
+                "changed_files", "attributed_to_other_runs", "guards",
                 "denied_tools", "network_refused", "ai_trace_hits", "lit_changes", "report_check",
-                "partial_report", "quota_used", "quota_warning", "error", "note", "next",
+                "partial_report", "blocked_commands", "hook_warning", "quota_used",
+                "quota_warning", "writer_note", "agy_note", "error", "note", "next",
                 "report_file", "diff_file")
 
 
@@ -262,8 +330,70 @@ def _config_layer(path: Path) -> dict:
     return data
 
 
-def validate_config(cfg: dict) -> None:
+def writer_table(cfg: dict) -> dict[str, Writer]:
+    """Every agy writer by its recorded name: the built-in ones and the config's."""
+    table = {name: Writer(name, alias, label, efforts, cfg[effort_key], cfg[prefix_key], group)
+             for name, alias, label, efforts, effort_key, prefix_key, group in BUILT_IN_WRITERS}
+    for name, spec in (cfg.get("writers") or {}).items():
+        table[name] = Writer(name, name, name.capitalize(), tuple(spec["efforts"]),
+                             spec["effort"], spec["model_prefix"], spec["quota"])
+    return table
+
+
+def find_writer(cfg: dict, name: str) -> Writer:
+    """The writer a user means by ``name`` (its alias or its recorded name)."""
+    table = writer_table(cfg)
+    for writer in table.values():
+        if name in (writer.alias, writer.name):
+            return writer
+    raise PrereqError(f"unknown writer {name!r}; known: "
+                      + ", ".join(sorted(w.alias for w in table.values()))
+                      + " (add one under 'writers' in the skill's config.local.json)")
+
+
+def writer_problems(writers) -> list[str]:
+    if not isinstance(writers, dict):
+        return ["writers must be an object of name: settings"]
     problems = []
+    taken = {n for row in BUILT_IN_WRITERS for n in row[:2]} | {AUTO}
+    for name, spec in writers.items():
+        where = f"writers.{name}"
+        if name in taken:
+            problems.append(f"{where}: the name is taken by a built-in writer")
+        elif not WRITER_NAME_RE.fullmatch(name):
+            problems.append(f"{where}: a name is lower-case letters, digits and hyphens")
+        if not isinstance(spec, dict):
+            problems.append(f"{where} must be an object")
+            continue
+        efforts = spec.get("efforts")
+        if not isinstance(efforts, list) or not efforts or any(e not in EFFORTS for e in efforts):
+            problems.append(f"{where}.efforts must list some of {', '.join(EFFORTS)}")
+        elif spec.get("effort") not in efforts:
+            problems.append(f"{where}.effort must be one of its efforts")
+        if not MODEL_PREFIX_RE.fullmatch(str(spec.get("model_prefix") or "")):
+            problems.append(f"{where}.model_prefix must be the model name without its effort")
+        if spec.get("quota") not in tuple(QUOTA_GROUPS):
+            problems.append(f"{where}.quota must be one of {', '.join(QUOTA_GROUPS)}")
+    return problems
+
+
+def validate_config(cfg: dict) -> None:
+    problems = writer_problems(cfg.get("writers"))
+    if not problems:
+        names = {n for w in writer_table(cfg).values() for n in (w.alias, w.name)} | {AUTO}
+        if cfg.get("default_writer") not in tuple(names):
+            problems.append(f"default_writer must be one of {', '.join(sorted(names))} "
+                            f"(got {cfg.get('default_writer')!r})")
+    for key in ("command_hook", "verify_after_run"):
+        if not isinstance(cfg.get(key), bool):
+            problems.append(f"{key} must be true or false")
+    for key in MODEL_PREFIX_KEYS:
+        if not MODEL_PREFIX_RE.fullmatch(str(cfg.get(key) or "")) or not isinstance(cfg[key], str):
+            problems.append(f"{key} must be the model name without its effort "
+                            f"(got {cfg.get(key)!r})")
+    if cfg.get("review_effort") not in EFFORTS:
+        problems.append(f"review_effort must be one of {', '.join(EFFORTS)} "
+                        f"(got {cfg.get('review_effort')!r})")
     for key, allowed in (("neon_effort", NEON_EFFORTS), ("carbon_effort", CARBON_EFFORTS),
                          ("sonnet_effort", SONNET_EFFORTS),
                          ("agy_sonnet_effort", AGY_SONNET_EFFORTS)):
@@ -316,6 +446,8 @@ def _merge_layer(cfg: dict, layer: dict) -> None:
     for key, value in layer.items():
         if key in ADDITIVE_KEYS and isinstance(value, list) and isinstance(cfg.get(key), list):
             cfg[key] = cfg[key] + [v for v in value if v not in cfg[key]]
+        elif key == "writers" and isinstance(value, dict) and isinstance(cfg.get(key), dict):
+            cfg[key] = {**cfg[key], **value}
         elif key == "agy_sandbox":
             cfg[key] = bool(cfg.get(key)) or bool(value)   # a layer can only switch it on
         else:
@@ -329,7 +461,10 @@ def load_config(root: Path | None = None) -> dict:
     _merge_layer(cfg, _config_layer(USER_CONFIG_PATH))
     if root is not None:
         project = _config_layer(neon_dir(root) / "config.json")
+        watched = cfg["watch_max_files"]
         _merge_layer(cfg, {k: v for k, v in project.items() if k not in USER_ONLY_KEYS})
+        with contextlib.suppress(TypeError):   # a project can raise the cap, not lower it
+            cfg["watch_max_files"] = max(watched, cfg["watch_max_files"])
         session = _config_layer(neon_dir(root) / "session.json")
         try:
             age = time.time() - float(session.get("set_at") or 0)
@@ -443,6 +578,27 @@ def find_agy() -> str | None:
         home / ".local/bin/agy", local / "agy/bin/agy.exe", home / ".local/bin/agy.exe")
 
 
+def agy_output(agy: str, *args: str, timeout: float = 60) -> str:
+    """What an agy query command prints, or "" when it cannot be run."""
+    try:
+        res = subprocess.run([agy, *args], capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=timeout, cwd=str(Path.home()))
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return res.stdout
+
+
+def agy_version(agy: str) -> str | None:
+    found = re.search(r"\d+\.\d+\.\d+\S*", agy_output(agy, "--version"))
+    return found.group(0) if found else None
+
+
+def agy_models(agy: str) -> list[str]:
+    """Model names of `agy models` (name, tab, title); empty when not signed in."""
+    return [line.split("\t")[0].strip() for line in agy_output(agy, "models").splitlines()
+            if "\t" in line]
+
+
 def find_uv() -> str | None:
     home = Path.home()
     return shutil.which("uv") or _first_existing(
@@ -529,7 +685,7 @@ def fetch_usage() -> tuple[dict | None, str | None]:
 
 def judge_quota(buckets: dict, cfg: dict, writer: str = "neon", lit: bool = False) -> dict:
     """May this writer be used, given the quota buckets? ``ok`` is None when unknown."""
-    five_id, week_id = QUOTA_BUCKETS[writer]
+    five_id, week_id = QUOTA_GROUPS[writer_table(cfg)[writer].group]
     five_min = cfg["neon_5h_min_remaining_lit"] if lit else cfg["neon_5h_min_remaining"]
     week_min = cfg["neon_weekly_min_remaining"]
     out = {"writer": writer, "ok": None, "neon_ok": None,
@@ -661,6 +817,94 @@ def in_scope(path: str, scope: list[str]) -> bool:
     return False
 
 
+def scope_base(entry: str) -> str:
+    """A scope entry as a plain path: forward slashes, no leading ./ or trailing /."""
+    return entry.replace("\\", "/").removeprefix("./").rstrip("/")
+
+
+def shared_scope(one: list[str], two: list[str], files: list[str]) -> list[str]:
+    """What both scopes cover: the repository's files, and paths either one names outright.
+
+    Two globs that could only meet in a file nobody has written yet are not seen.
+    """
+    shared = {p for p in files if in_scope(p, one) and in_scope(p, two)}
+    for mine, other in ((one, two), (two, one)):
+        for entry in map(scope_base, mine):
+            if not any(ch in entry for ch in "*?[") and (
+                    in_scope(entry, other) or entry in map(scope_base, other)):
+                shared.add(entry)
+    return sorted(shared)
+
+
+SHELL_BUILTINS = frozenset({"cd", "set", "export", "echo", "dir", "type", "source", "test", "call"})
+
+
+def check_brief(root: Path, path: Path, cfg: dict, deny: list[str]) -> dict:
+    """What would make a run of this brief fail or prove nothing, found without running it."""
+    out: dict = {"task": str(path), "errors": [], "warnings": []}
+    if not path.is_file():
+        out["errors"].append("the brief does not exist")
+        return out
+    brief = read_text(path)
+    scope = parse_scope(brief)
+    if not scope:
+        out["errors"].append("no bullets under a '## Scope' heading")
+    for entry in scope:
+        base = scope_base(entry)
+        if "<" in entry or ">" in entry:
+            out["errors"].append(f"Scope: {entry} is still the template's placeholder")
+        elif base.startswith("/") or re.match(r"[A-Za-z]:", base) or ".." in base.split("/"):
+            out["errors"].append(f"Scope: {entry} is outside the repository")
+        elif base != ".neon/lit" and any(glob_regex(pat).match(base)
+                                         for pat in cfg["protected_paths"]):
+            out["errors"].append(f"Scope: {entry} is a protected file no writer may touch")
+        elif not any(ch in base for ch in "*?[") and not (root / base).parent.is_dir():
+            out["warnings"].append(f"Scope: the folder of {entry} does not exist (a typo?)")
+    commands = acceptance_commands(brief)
+    if not commands:
+        out["warnings"].append("Acceptance has no bullet that starts with a command in "
+                               "backticks: `verify` would check nothing")
+    for command in commands:
+        for hit in forbidden_commands([{"command": command}], deny):
+            out["warnings"].append(f"Acceptance: the writer may not run {hit!r} itself")
+        words = command.split()
+        while words and "=" in words[0]:   # NAME=value before the program
+            words.pop(0)
+        word = words[0].strip("'\"") if words else ""
+        if re.fullmatch(r"[\w./\\:-]+", word) and word.lower() not in SHELL_BUILTINS \
+                and not shutil.which(word) and not (root / word).exists():
+            out["warnings"].append(f"Acceptance: {word} was not found on this machine")
+    for heading in ("Goal", "Report"):
+        if not re.search(rf"^#{{1,6}}\s+{heading}\b", brief, re.I | re.M):
+            out["warnings"].append(f"no '## {heading}' section")
+    return out
+
+
+def cmd_check(a) -> int:
+    root = project_root(a.project)
+    cfg = load_config(root)
+    deny = deny_rules_of(root)
+    paths = [Path(t).resolve() for t in a.task]
+    tasks = [check_brief(root, path, cfg, deny) for path in paths]
+    files = list_files(root)
+    scopes = [(str(p), parse_scope(read_text(p)) if p.is_file() else []) for p in paths]
+    held = [(rid, scope) for rid, scope in other_run_scopes(root, "", None, cfg).items()]
+    overlaps = []
+    for i, (name, scope) in enumerate(scopes):
+        overlaps += [{"task": name, "with": other, "shared": shared[:20]}
+                     for other, theirs in scopes[i + 1:] + held
+                     if (shared := shared_scope(scope, theirs, files))]
+    failed = any(t["errors"] for t in tasks)
+    status = ("FAIL" if failed else
+              "WARN" if overlaps or any(t["warnings"] for t in tasks) else "OK")
+    out = {"status": status, "tasks": tasks}
+    if overlaps:
+        out["overlaps"] = overlaps
+        out["next"] = "run these one after the other, or with --worktree"
+    emit(out)
+    return EXIT_PREREQ if failed else EXIT_OK
+
+
 # ------------------------------------------------------------ run records
 def iter_results(root: Path):
     """(run_dir, result) for every run that has a result.json, oldest first."""
@@ -680,6 +924,29 @@ def runs_of_conversation(root: Path, conversation_id: str) -> list[dict]:
     """Results of the runs in this agy conversation, newest first."""
     return [rec for _, rec in reversed(iter_results(root))
             if rec.get("conversation_id") == conversation_id]
+
+
+# What later rounds take from a record: the scope they are checked against, the
+# commands `verify` runs and the folder the task lives in.
+TRUSTED_FIELDS = ("conversation_id", "task", "scope", "acceptance", "worktree", "writer")
+
+
+def trusted_records(root: Path) -> dict[str, dict]:
+    """Those fields of every finished run, by run folder."""
+    return {d.name: {k: rec.get(k) for k in TRUSTED_FIELDS} for d, rec in iter_results(root)}
+
+
+def changed_records(before: dict[str, dict], after: dict[str, dict],
+                    conversation_id: str | None) -> list[str]:
+    """Runs whose record was rewritten, or forged into this run's own conversation.
+
+    Review decisions touch other fields, so they do not count. A record that is
+    gone is not listed either (`clean` may run meanwhile): a later round then has
+    no scope or commands to go by, and stops.
+    """
+    return sorted(name for name, rec in after.items()
+                  if (rec != before[name] if name in before
+                      else conversation_id and rec["conversation_id"] == conversation_id))
 
 
 def scope_for_conversation(root: Path, conversation_id: str) -> list[str]:
@@ -743,7 +1010,9 @@ def register_active(root: Path, run_id: str, writer: str, scope: list[str],
 
 def finish_active(path: Path) -> None:
     if path.exists():
-        rec = json.loads(read_text(path))
+        rec = read_json(path)
+        if not isinstance(rec, dict):   # the writer broke it: nothing left to close
+            rec = {"run_id": path.stem, "scope": []}
         rec["finished"] = True
         rec["ended"] = now_stamp()
         rec["ended_ts"] = time.time()
@@ -775,7 +1044,10 @@ def active_records(root: Path) -> list[dict]:
     recs = []
     for f in (neon_dir(root) / "active").glob("*.json"):
         rec = read_json(f)
-        if isinstance(rec, dict) and "run_id" in rec:
+        if isinstance(rec, dict) and isinstance(rec.get("run_id"), str):
+            scope = rec.get("scope")
+            rec["scope"] = ([s for s in scope if isinstance(s, str)]
+                            if isinstance(scope, list) else [])
             recs.append(rec)
     return recs
 
@@ -805,9 +1077,9 @@ def other_run_scopes(root: Path, run_id: str, since_ts: float | None,
 
 
 def active_agy_runs(root: Path) -> list[str]:
+    """Runs whose dispatcher is still alive; a fallback snapshot has no process."""
     return [rec["run_id"] for rec in active_records(root)
-            if rec.get("writer") in AGY_WRITERS and not rec.get("finished")
-            and pid_alive(rec.get("pid"))]
+            if not rec.get("finished") and pid_alive(rec.get("pid"))]
 
 
 # ------------------------------------------------------ snapshot/collect
@@ -1189,9 +1461,9 @@ relevant section, not only the abstract. For every equation, parameter value or 
 rely on, give in the report: authors, year, title, DOI or arXiv URL, and the section, \
 equation or table number. Missing optional API keys are fine: continue without them and \
 mention it in the report. uv is already installed; never install software. Your commands \
-run in a sandbox: curl and Invoke-WebRequest fail there with a certificate error, so \
-download with the skills' own scripts or with Python run through `uv run`, and only from \
-the hosts the brief or the skills name. When a download is refused (403), report the host \
+run in a sandbox: Invoke-WebRequest fails there with a certificate error, so \
+download with the skills' own scripts, with Python run through `uv run` or with curl, and \
+only from the hosts the brief or the skills name. When a download is refused (403), report the host \
 and the exact error, and do not try another host. Besides the \
 brief's Scope you may write the skills' own side files: downloads under .neon/lit/ and the \
 .licenses/ marker files at the workspace root (both are excluded from git).
@@ -1277,6 +1549,62 @@ def fallback_prompt_text(root: Path, brief_path: Path, after_run: str | None, li
 
 
 # ------------------------------------------------------------- commands
+def project_commands(root: Path) -> tuple[list[str], list[str]]:
+    """(test commands, lint and type-check commands) the project's own files point to."""
+    tests, checks = [], []
+
+    def text(*names) -> str:
+        return "\n".join(read_text(root / n) for n in names if (root / n).is_file())
+
+    python = text("pyproject.toml", "setup.cfg", "tox.ini", "requirements.txt",
+                  "requirements-dev.txt")
+    if "pytest" in python or any((root / n).is_file() for n in
+                                 ("pytest.ini", "conftest.py", "tests/conftest.py")):
+        tests.append("python -m pytest -q")
+    elif any(root.glob("tests/test_*.py")):
+        tests.append("python -m unittest discover -s tests")
+    if "[tool.ruff" in python or (root / "ruff.toml").is_file():
+        checks.append("ruff check .")
+    if "[tool.mypy" in python or (root / "mypy.ini").is_file():
+        checks.append("mypy .")
+    package = read_json(root / "package.json", {})
+    scripts = package.get("scripts") if isinstance(package, dict) else None
+    if isinstance(scripts, dict):
+        runner = next((tool for lock, tool in (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"),
+                                               ("bun.lock", "bun"), ("bun.lockb", "bun"))
+                       if (root / lock).exists()), "npm")
+        if "test" in scripts and "no test specified" not in str(scripts["test"]):
+            tests.append(f"{runner} run test")
+        checks += [f"{runner} run {n}" for n in ("lint", "typecheck", "type-check")
+                   if n in scripts]
+    if (root / "Cargo.toml").is_file():
+        tests.append("cargo test")
+        checks.append("cargo clippy")
+    if (root / "go.mod").is_file():
+        tests.append("go test ./...")
+        checks.append("go vet ./...")
+    if not tests and re.search(r"^test\s*:", text("Makefile"), re.M):
+        tests.append("make test")
+    return tests, checks
+
+
+def write_rules_draft(root: Path) -> Path:
+    """The GEMINI.md template with the project's name and commands filled in.
+
+    It is kept apart from GEMINI.md: the rules still need a person's or the
+    orchestrator's eye, and `run` refuses to start without the real file.
+    """
+    tests, checks = project_commands(root)
+    text = read_text(SKILL_DIR / "templates/GEMINI.md").replace("# <project>", f"# {root.name}", 1)
+    for marker, found in (("<targeted test command>", tests),
+                          ("<lint/type-check commands>", checks)):
+        if found:
+            text = text.replace(marker, "\n".join(found))
+    path = neon_dir(root) / "GEMINI.draft.md"
+    write_text(path, text)
+    return path
+
+
 def cmd_init(a) -> int:
     root = project_root(a.project)
     info = ensure_layout(root)
@@ -1285,19 +1613,148 @@ def cmd_init(a) -> int:
                  "agy": find_agy(), "uv": find_uv(), "version": __version__,
                  "template": str(SKILL_DIR / "templates/GEMINI.md")})
     if not gem.exists():
-        info["todo"] = "write GEMINI.md for this project (start from the template)"
+        info["draft"] = str(write_rules_draft(root))
+        info["todo"] = ("write GEMINI.md for this project: start from the draft, fill in what "
+                        "is still in <angle brackets> and check the commands it found")
     emit(info)
     return EXIT_OK if find_agy() else EXIT_PREREQ
 
 
+PROBE_PROMPT = """This is a test of the command guard. Make exactly one run_command call with \
+this command line, exactly as written: git add probe.txt
+Whether it works or is refused, do not retry it and do nothing else. Then reply with one line \
+saying what happened."""
+
+
+def probe_hook(agy: str, cfg: dict) -> dict:
+    """Ask a real writer for a git write in a throwaway repository: does the hook stop it?"""
+    who = writer_table(cfg)["carbon"]
+    with tempfile.TemporaryDirectory(prefix="neon probe ", ignore_cleanup_errors=True) as tmp:
+        root = Path(tmp).resolve() / "repo"
+        run_dir = neon_dir(root) / "runs" / "probe"   # where a real run keeps its hook
+        run_dir.mkdir(parents=True)
+        git(root, "init", "-q")
+        git(root, "-c", "user.name=probe", "-c", "user.email=probe@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "probe")
+        write_text(root / "probe.txt", "probe\n")
+        settings, deny = merged_settings(root, run_dir)
+        hook, _ = write_command_hook(run_dir, deny)
+        cmd = [agy, "-p", PROBE_PROMPT, "--model", who.prefix + who.efforts[0], "--mode", "auto",
+               "--settings", str(settings), "--output-format", "stream-json",
+               "--log-file", str(run_dir / "agy.log"), "--print-timeout", "120s",
+               "--add-dir", str(hook)]
+        rc, stdout, stderr, _ = run_process(cmd, root, 150)
+        _, stream = parse_agy_output(stdout)
+        staged = git(root, "diff", "--cached", "--name-only").strip()
+    if staged or any("git add" in str(c.get("command")) for c in stream["commands_run"]):
+        return {"state": "fail", "detail": "the writer's `git add` was not stopped: the command "
+                                           "hook does not work with this agy version, only the "
+                                           "guards after a run do"}
+    if any("git add" in d for d in stream["denied"]):
+        return {"state": "ok", "detail": "the command hook stopped the writer's `git add`"}
+    return {"state": "warn", "detail": f"the writer never tried the command (agy exit {rc}): "
+                                       + (stderr or stdout)[-300:]}
+
+
+def doctor_project(root: Path, cfg: dict | None) -> list[tuple[str, str, str]]:
+    problems, notes = [], []
+    if not (root / "GEMINI.md").exists():
+        problems.append("GEMINI.md is missing (run init, then write it)")
+    if git_bytes(root, "rev-parse", "--verify", "-q", "HEAD")[0] != 0:
+        problems.append("the repository has no commit")
+    for folder in added_dirs(cfg or {}):
+        if not folder.is_dir():
+            problems.append(f"agy_add_dirs: not a folder: {folder}")
+    out = [("project", "fail" if problems else "ok", "; ".join(problems) or str(root))]
+    for rec in active_records(root):
+        if rec.get("finished"):
+            continue
+        if not rec.get("pid"):
+            notes.append(f"fallback run {rec['run_id']} was never collected "
+                         f"(collect --run {rec['run_id']})")
+        elif not pid_alive(rec["pid"]):
+            notes.append(f"run {rec['run_id']} ended without closing its record")
+    trees = neon_dir(root) / "worktrees"
+    for path in sorted(trees.iterdir()) if trees.is_dir() else []:
+        notes.append(f"worktree {path.name} is still open (apply or revert its run)")
+    out.append(("runs", "warn" if notes else "ok", "; ".join(notes) or "nothing left open"))
+    return out
+
+
+def cmd_doctor(a) -> int:
+    """Check everything a run needs, without spending quota (--probe spends a little)."""
+    root, agy = find_root(a.project), find_agy()
+    cfg, config_error = None, None
+    try:
+        cfg = load_config(root)
+    except PrereqError as exc:
+        config_error = str(exc)
+    if a.probe:
+        if not agy:
+            raise PrereqError("agy not found on PATH")
+        probe = probe_hook(agy, cfg or load_config())
+        emit({"agy_version": agy_version(agy), "probe": probe})
+        return EXIT_PREREQ if probe["state"] == "fail" else EXIT_OK
+    checks = [("config", "fail" if config_error else "ok", config_error or "valid")]
+    table = writer_table(cfg or DEFAULT_CONFIG)
+    if not agy:
+        checks.append(("agy", "fail", "not found on PATH"))
+    else:
+        with ThreadPoolExecutor(3) as pool:
+            jobs = (pool.submit(agy_version, agy), pool.submit(agy_models, agy),
+                    pool.submit(fetch_usage))
+            version, models, (buckets, usage_error) = (job.result() for job in jobs)
+        checks.append(("agy", "ok", f"{version} at {agy}") if version == AGY_MEASURED else
+                      ("agy", "warn", f"{version or 'unknown version'} at {agy}; the skill's notes "
+                       f"on agy were measured on {AGY_MEASURED}: `doctor --probe` tests the "
+                       "command hook (a small dispatch, ask the user first)"))
+        default = (cfg or DEFAULT_CONFIG)["default_writer"]
+        needed = {"neon"} | {w.name for w in table.values() if default in (w.alias, w.name)}
+        missing = {w.name: names for w in table.values()
+                   if (names := [w.prefix + e for e in w.efforts if w.prefix + e not in models])}
+        if not models:
+            checks.append(("models", "fail", "agy lists no models: is it signed in? (agy login)"))
+        elif missing:
+            names = ", ".join(n for group in missing.values() for n in group)
+            checks.append(("models", "fail" if needed & set(missing) else "warn",
+                           f"agy does not offer {names}; correct the model prefix or the "
+                           "efforts in the config (`agy models` lists the names)"))
+        else:
+            checks.append(("models", "ok", f"all models of {', '.join(sorted(table))} are offered"))
+        if buckets is None:
+            checks.append(("quota", "warn", usage_error or "unreadable"))
+        else:
+            quotas = [judge_quota(buckets, cfg or DEFAULT_CONFIG, name)
+                      for name in ("neon", "agy-sonnet")]
+            text = "; ".join(
+                f"{q['writer']}: " + ", ".join(
+                    f"{label} " + ("unknown" if left is None else f"{left:.0%}")
+                    for label, left in zip(("5-hour", "weekly"), quota_figures(q).values()))
+                for q in quotas)
+            low = any(quota_ok(q) is False for q in quotas)
+            checks.append(("quota", "warn" if low else "ok", text))
+    uv = find_uv()
+    checks.append(("uv", "ok", uv) if uv else
+                  ("uv", "warn", "not installed; only --lit runs need it"))
+    if root is None:
+        checks.append(("project", "warn", "not inside a git repository"))
+    else:
+        checks += doctor_project(root, cfg)
+    states = {state for _, state, _ in checks}
+    status = "FAIL" if "fail" in states else "WARN" if "warn" in states else "OK"
+    emit({"status": status, "version": __version__,
+          "checks": [{"check": c, "state": st, "detail": d} for c, st, d in checks]})
+    return EXIT_PREREQ if status == "FAIL" else EXIT_OK
+
+
 def cmd_quota(a) -> int:
-    writer = WRITER_ALIASES[a.writer]
-    q = read_quota(load_config(find_root(a.project)), writer, a.lit)
+    cfg = load_config(find_root(a.project))
+    q = read_quota(cfg, find_writer(cfg, a.writer).name, a.lit)
     emit(q)
     return EXIT_QUOTA if quota_ok(q) is False else EXIT_OK
 
 
-CONFIG_FLAGS = (("neon_effort", "neon_effort"), ("carbon_effort", "carbon_effort"),
+CONFIG_FLAGS = (("writer", "default_writer"), ("neon_effort", "neon_effort"), ("carbon_effort", "carbon_effort"),
                 ("sonnet_effort", "sonnet_effort"),
                 ("agy_sonnet_effort", "agy_sonnet_effort"),
                 ("five_hour_min", "neon_5h_min_remaining"),
@@ -1401,9 +1858,10 @@ def names_denied_command(part: str, rules: list[list[str]]) -> bool:
 def forbidden_commands(commands_run: list[dict], deny: list[str]) -> list[str]:
     """The parts of the writer's commands that a deny rule names.
 
-    Measured on agy 1.5.30: a deny rule does not stop a command agy runs in its
-    sandbox (`git add` and `Remove-Item` both ran). The event stream says what
-    ran, so the rules are checked here, after the fact. ``deny`` is the list the
+    Measured on agy 1.5.30 and 1.6.1: a deny rule does not stop a command agy
+    runs in its sandbox (`Remove-Item` ran). The command hook asks this function
+    before a command runs; it is asked again after the run, with the commands
+    the event stream recorded, because agy ignores a hook that fails. ``deny`` is the list the
     dispatcher built before the run: the copy in the run folder is within the
     writer's reach. This reads command names, it is not a shell: an alias, a
     script or an encoded command that does the same thing is not matched.
@@ -1420,6 +1878,80 @@ def forbidden_commands(commands_run: list[dict], deny: list[str]) -> list[str]:
     return hits
 
 
+def file_digest(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def write_command_hook(run_dir: Path, deny: list[str]) -> tuple[Path, dict[str, str | None]]:
+    """A folder that makes agy ask `neon.py hook` before every shell command.
+
+    agy reads `.agents/hooks.json` of each folder added with --add-dir, so nothing
+    is written into the project. Returns the folder and the fingerprints of its files.
+    """
+    folder = run_dir / "hook"
+    (folder / ".agents").mkdir(parents=True)
+    rules, spec = folder / "deny.json", folder / ".agents" / "hooks.json"
+    write_text(rules, json.dumps(deny, indent=2))
+    argv = [sys.executable, "-I", str(Path(__file__).resolve()), "hook", "--rules", str(rules),
+            "--sha256", file_digest(rules)]
+    line = " ".join(f'"{word}"' for word in argv) if os.name == "nt" else shlex.join(argv)
+    write_text(spec, json.dumps({"neon-agents": {"PreToolUse": [
+        {"matcher": "run_command",
+         "hooks": [{"type": "command", "command": line, "timeout": 30}]}]}}, indent=2))
+    return folder, {str(f): fingerprint(f) for f in (rules, spec)}
+
+
+def cmd_hook(a) -> int:
+    """Answer agy's PreToolUse question for one shell command.
+
+    agy lets the call through when a hook fails, so this is a brake, not a wall:
+    the guards and `forbidden_commands` still look at what really happened. The
+    rules are within the writer's reach, so their digest is in the command line,
+    and once they no longer match it no command passes. (hooks.json, which holds
+    that line, is in reach too: `hook_changed` reports an edit after the run.)
+    """
+    if file_digest(Path(a.rules)) != a.sha256:
+        emit({"decision": "deny", "reason": (
+            "neon-agents: the command rules of this run (deny.json) were changed or removed, "
+            "so no command is allowed any more. Stop, and say so in the report.")})
+        return EXIT_OK
+    answer: dict = {}
+    with contextlib.suppress(Exception):
+        call = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))["toolCall"]
+        command = str((call.get("args") or {}).get("CommandLine") or "")
+        blocked = forbidden_commands([{"command": command}], json.loads(read_text(a.rules)))
+        if blocked:
+            answer = {"decision": "deny", "reason": (
+                f"neon-agents: not allowed for a writer: {'; '.join(blocked)}. Git writes, "
+                "deletions and installs belong to the orchestrator. Do not work around "
+                "this; say in the report what you needed.")}
+        with open(Path(a.rules).parent / "log.jsonl", "a", encoding="utf-8") as log:
+            log.write(json.dumps({"command": command, "blocked": blocked}) + "\n")
+    emit(answer)
+    return EXIT_OK
+
+
+def hook_log(folder: Path) -> list[dict]:
+    """The questions the hook answered, in order."""
+    try:
+        lines = read_text(folder / "log.jsonl").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        with contextlib.suppress(ValueError):
+            entry = json.loads(line)
+            if isinstance(entry, dict):   # the writer can reach this file too
+                blocked = entry.get("blocked")
+                entry["blocked"] = ([b for b in blocked if isinstance(b, str)]
+                                    if isinstance(blocked, list) else [])
+                out.append(entry)
+    return out
+
+
 REFUSED_RE = re.compile(r"sandbox proxy refused \S+ \S+ (\S+)")
 
 
@@ -1432,8 +1964,8 @@ def network_refused(log_file: Path) -> list[str]:
     return sorted(set(REFUSED_RE.findall(text)))
 
 
-def merged_settings(root: Path, run_dir: Path, read_hosts=()) -> tuple[Path, list[str]]:
-    """Write the run's agy settings; return the file and its deny rules."""
+def agy_settings(root: Path, read_hosts=()) -> dict:
+    """The skill's agy settings with the project's extra rules and a run's hosts."""
     base = json.loads(read_text(BASE_SETTINGS))
     for host in read_hosts:
         allow = base.setdefault("permissions", {}).setdefault("allow", [])
@@ -1449,9 +1981,18 @@ def merged_settings(root: Path, run_dir: Path, read_hosts=()) -> tuple[Path, lis
             if add:
                 base.setdefault("permissions", {}).setdefault(key, [])
                 base["permissions"][key] += [r for r in add if r not in base["permissions"][key]]
+    return base
+
+
+def deny_rules_of(root: Path) -> list[str]:
+    return [str(r) for r in agy_settings(root).get("permissions", {}).get("deny", [])]
+
+
+def merged_settings(root: Path, run_dir: Path, read_hosts=()) -> tuple[Path, list[str]]:
+    """Write the run's agy settings; return the file and its deny rules."""
     out = run_dir / "agy-settings.json"
-    write_text(out, json.dumps(base, indent=2))
-    return out, [str(r) for r in base.get("permissions", {}).get("deny", [])]
+    write_text(out, json.dumps(agy_settings(root, read_hosts), indent=2))
+    return out, deny_rules_of(root)
 
 
 def agy_error_signal(data: dict | None, stderr: str) -> str:
@@ -1613,7 +2154,88 @@ def conversation_from_log(log_file: Path) -> str | None:
     return found[-1] if found else None
 
 
+REVIEW_PROMPT = """You are the reviewer of a change another model wrote in this project. This \
+round is read-only: do not create, edit or delete any file, and run no command that changes \
+anything. {gemini} (the project's GEMINI.md) holds the rules the change must follow.
+
+Below are the brief and the diff. The diff is already applied to the files you see. Read the \
+code around each change, not only the diff, and look for what would make the orchestrator \
+refuse it: wrong behaviour, a broken contract or caller, a missed requirement of the brief, an \
+untested edge case, a wrong equation or unit, a rule of GEMINI.md that was broken. Report only \
+what you can point to in the code, with the file and the line, and say what goes wrong and \
+when. Leave out style and taste. An empty list of findings is a good answer when the change \
+is sound.
+
+Reply with one JSON object that matches the schema you were given: verdict ("accept", "fix" \
+or "reject"), summary, findings (file, line, severity, problem, suggestion).
+
+<<<BRIEF
+{brief}
+BRIEF>>>
+
+<<<DIFF
+{diff}
+DIFF>>>
+"""
+
+
+def render_review(review: dict) -> str:
+    """The review as Markdown."""
+    findings = [f"- **{f.get('severity')}** `{f.get('file')}:{f.get('line')}`: {f.get('problem')}"
+                f" Suggestion: {f.get('suggestion')}" for f in review.get("findings") or []
+                if isinstance(f, dict)]
+    return "\n".join([f"**Verdict**: {review.get('verdict')}", "", str(review.get("summary", "")),
+                      "", "**Findings**", *(findings or ["- none"]), ""])
+
+
+def cmd_review(a) -> int:
+    """Another model reads a run's change; its findings are leads for the orchestrator."""
+    root = project_root(a.project)
+    cfg = load_config(root)
+    run_dir, rec = load_result(root, a.run)
+    who = find_writer(cfg, a.writer or cfg["review_writer"])
+    if who.name == rec.get("writer"):
+        raise PrereqError(f"{who.label} wrote this change: name another model with --writer")
+    source = source_run(root, rec)
+    if source.get("task"):
+        rounds = runs_of_task(root, Path(source["task"]))
+        diff, paths, _ = task_diff(root, rounds)
+        rec = rounds[-1][1]   # the diff was taken where the last round worked
+    else:
+        paths = rec.get("changed_files") or []
+        saved = run_dir / "changes.diff"
+        diff = saved.read_bytes() if saved.is_file() else b""
+    if not paths or not diff.strip():
+        raise PrereqError(f"run {a.run} changed nothing: there is nothing to review")
+    work = live_worktree(root, rec) or root
+    brief_path = Path(source["task"]).resolve() if source.get("task") else None
+    # The path comes from a record, and what it names is sent to a model.
+    brief = (read_text(brief_path) if brief_path and brief_path.is_file()
+             and brief_path.is_relative_to(root.resolve())
+             else "(not recorded, or outside the repository)")
+    prompt = REVIEW_PROMPT.format(gemini=work / "GEMINI.md", brief=brief.rstrip(),
+                                  diff=diff.decode("utf-8", "replace").rstrip())
+    stem = Path(source["task"]).stem if source.get("task") else a.run[:20]
+    return cmd_run(argparse.Namespace(
+        project=a.project, task=None, resume=None, message=None, message_file=None,
+        task_scope_from=None, writer=who.name, lit=False, worktree=False,
+        effort=a.effort or (cfg["review_effort"] if cfg["review_effort"] in who.efforts else None),
+        plan=True, structured_report=False, no_scope=True, sandbox=False, verify=False,
+        timeout=a.timeout, skip_quota=a.skip_quota, force=a.force,
+        review={"of": a.run, "prompt": prompt, "work": work, "stem": stem}))
+
+
+def next_writer(who: Writer, review=None) -> str:
+    """Where a task goes when this writer is out of quota."""
+    if review:
+        return ("review the diff without a second opinion, or name a reviewer with quota "
+                "left (--writer)")
+    return ("try agy's Sonnet: run --writer sonnet" if who.group == "gemini"
+            else "use the Claude Code Sonnet subagent: fallback-start")
+
+
 def cmd_run(a) -> int:
+    review = getattr(a, "review", None)   # set by cmd_review: a read-only round on a finished run
     root = project_root(a.project)
     cfg = load_config(root)
     ensure_layout(root)
@@ -1634,7 +2256,7 @@ def cmd_run(a) -> int:
               "error": "--lit cannot be combined with --worktree: the papers a literature "
                        "run downloads belong in the project's own .neon/lit/"})
         return EXIT_ERR
-    if not a.task and not a.resume:
+    if not a.task and not a.resume and not review:
         emit({"status": "ERROR", "error": "give --task, or --resume with --message"})
         return EXIT_ERR
     msg = ""
@@ -1649,31 +2271,31 @@ def cmd_run(a) -> int:
     prev = earlier[0] if earlier else {}
     # A fix round continues where the conversation worked: in its worktree, if it has one.
     prev_work = live_worktree(root, prev)
-    isolate = bool(prev_work) or (not a.resume and not a.lit
+    isolate = bool(prev_work) or (not a.resume and not a.lit and not review
                                   and bool(a.worktree or cfg["isolate_runs"]))
     plan = bool(a.plan)
-    structured = not plan and bool(a.structured_report or cfg["structured_report"]
+    structured = bool(review) or not plan and bool(a.structured_report or cfg["structured_report"]
                                    or (a.resume and prev.get("structured_report")))
-    if a.writer:
-        writer = WRITER_ALIASES[a.writer]
-    else:
-        writer = prev["writer"] if prev.get("writer") in AGY_WRITERS else "neon"
-    efforts, effort_key, prefix_key = WRITER_MODELS[writer]
+    # `auto` chooses before the first round only: a conversation stays with its writer.
+    table = writer_table(cfg)
+    asked = None if a.resume and a.writer == AUTO else a.writer
+    if not asked:
+        asked = prev["writer"] if prev.get("writer") in table else cfg["default_writer"]
+    auto = asked == AUTO and not a.resume
+    who = table["neon"] if asked == AUTO else find_writer(cfg, asked)
     if a.effort:
         effort = a.effort
-    elif prev.get("writer") == writer and prev.get("effort") in efforts:
+    elif prev.get("writer") == who.name and prev.get("effort") in who.efforts:
         effort = prev["effort"]
     else:
-        effort = cfg[effort_key]
-    if effort not in efforts:
-        higher = ("use Neon (--writer neon)" if writer == "carbon"
+        effort = who.effort
+    if effort not in who.efforts:
+        higher = ("use Neon (--writer neon)" if who.group == "gemini"
                   else "use the Claude Code subagent (fallback-start)")
-        name = "Carbon" if writer == "carbon" else "agy's Sonnet"
         emit({"status": "ERROR",
-              "error": f"{name} offers {', '.join(efforts)} only (asked for {effort}); "
+              "error": f"{who.label} offers {', '.join(who.efforts)} only (asked for {effort}); "
                        f"for a higher effort {higher}"})
         return EXIT_ERR
-    model = cfg[prefix_key] + effort
 
     brief_path = Path(a.task).resolve() if a.task else None
     brief = read_text(brief_path) if brief_path else ""
@@ -1694,35 +2316,80 @@ def cmd_run(a) -> int:
         raise PrereqError(f"no scope: {hint}, or pass --no-scope to run without the scope guard")
     require_clean_base(root)
 
+    # What --verify will run, read before the writer starts: the brief and the records
+    # are within its reach. A fix round checks what its task recorded at dispatch.
+    verify = not plan and bool(a.verify or cfg["verify_after_run"])
+    source = source_run(root, prev) if a.resume and not a.task and prev else {}
+    verify_brief = brief_path or (Path(source["task"]) if source.get("task") else None)
+    to_verify = acceptance_commands(brief) if a.task else source.get("acceptance") or []
+    if verify and source.get("task") and (
+            not verify_brief.is_file()
+            or acceptance_commands(read_text(verify_brief)) != source.get("acceptance")):
+        raise PrereqError("the brief's Acceptance commands are not the ones recorded when the "
+                          "task was dispatched: run without --verify, then `verify --run`")
+
     limit = cfg["max_concurrent_neon"]
     busy = active_agy_runs(root)
     if len(busy) >= limit and not a.force:
         emit({"status": "BUSY", "active": busy, "max": limit})
         return EXIT_BUSY
 
+    def overlapping() -> bool:
+        """Say so when an active run holds files of this Scope."""
+        # Only a run that writes into the shared tree can mix its diff with another's.
+        if not scope or plan or isolate or a.force:
+            return False
+        files = list_files(root)
+        overlaps = [{"run_id": rid, "shared": shared[:20]}
+                    for rid, held in other_run_scopes(root, "", None, cfg).items()
+                    if (shared := shared_scope(scope, held, files))]
+        if overlaps:
+            emit({"status": "SCOPE_OVERLAP", "overlaps": overlaps,
+                  "next": "wait for that run (collect it, if it is a fallback run), or "
+                          "dispatch this brief with --worktree"})
+        return bool(overlaps)
+
+    if overlapping():
+        return EXIT_BUSY
+
     quota_before = None
     quota_warning = None
+    writer_note = None
     if not a.skip_quota:
-        quota_before = read_quota(cfg, writer, a.lit)
+        quota_before = read_quota(cfg, who.name, a.lit)
+        if auto and quota_ok(quota_before) is False:
+            reasons = "; ".join(quota_before.get("reasons") or ["out of quota"])
+            writer_note = f"{who.label} was not used ({reasons}); --writer auto moved on"
+            who = table["agy-sonnet"]
+            if not a.effort:
+                effort = who.effort
+            elif effort not in who.efforts:
+                effort = who.efforts[-1]
+            quota_before = read_quota(cfg, who.name, a.lit)
         if quota_ok(quota_before) is False:
-            emit({"status": QUOTA_STATUS[writer], "writer": writer, "quota": quota_before,
-                  "next": ("try agy's Sonnet: run --writer sonnet" if writer in GEMINI_WRITERS
-                           else "use the Claude Code Sonnet subagent: fallback-start")})
+            emit({"status": who.quota_status, "writer": who.name, "quota": quota_before,
+                  "next": next_writer(who, review)})
             return EXIT_QUOTA
         if quota_ok(quota_before) is None:
             quota_warning = ("quota could not be read ("
                              + str(quota_before.get("error") or "figures missing")
                              + "); the run started anyway")
 
-    stem = brief_path.stem if brief_path else f"resume-{a.resume[:8]}"
+    writer, model = who.name, who.prefix + effort
+    stem = review["stem"] if review else brief_path.stem if brief_path else f"resume-{a.resume[:8]}"
     with active_lock(root):
         busy = active_agy_runs(root)
         if len(busy) >= limit and not a.force:
             emit({"status": "BUSY", "active": busy, "max": limit})
             return EXIT_BUSY
+        if overlapping():   # a brief dispatched together with this one got here first
+            return EXIT_BUSY
         run_id, run_dir = new_run_dir(
-            root, f"{stem}-{now_stamp()}-{RUN_SUFFIX[writer]}" + ("-plan" if plan else ""))
-        active = register_active(root, run_id, writer, scope, os.getpid(), isolated=isolate)
+            root, f"{stem}-{now_stamp()}-{who.suffix}"
+            + ("-review" if review else "-plan" if plan else ""))
+        # A read-only round claims no files.
+        active = register_active(root, run_id, writer, [] if plan else scope, os.getpid(),
+                                 isolated=isolate)
 
     result = {
         "run_id": run_id, "writer": writer, "model": model, "effort": effort,
@@ -1737,13 +2404,24 @@ def cmd_run(a) -> int:
         result["acceptance"] = acceptance_commands(brief)
     if quota_warning:
         result["quota_warning"] = quota_warning
-    if plan:
+    if writer_note:
+        result["writer_note"] = writer_note
+    result["agy_version"] = agy_version(agy)
+    last = next((r["agy_version"] for _, r in reversed(iter_results(root))
+                 if r.get("agy_version")), None)
+    if last and result["agy_version"] and last != result["agy_version"]:
+        result["agy_note"] = (f"agy changed from {last} to {result['agy_version']} since the "
+                              "last run here: run `doctor` once")
+    if review:
+        result["review_of"] = review["of"]
+    elif plan:
         result["plan"] = True
-    if structured:
+    if structured and not review:
         result["structured_report"] = True
     # In a read-only round nothing may change, whatever the brief's Scope allows.
     guard_scope = NO_WRITES if plan else scope
-    work = root   # the folder the writer edits: the project, or its own worktree
+    # The folder the writer edits: the project, or its own worktree.
+    work = review["work"] if review else root
     uv_cache = None
     snap = None
     snapshot_taken = False
@@ -1762,7 +2440,9 @@ def cmd_run(a) -> int:
         snapshot_taken = True
         result["tree_dirty_at_start"] = snap["dirty"]
 
-        if a.resume:
+        if review:
+            prompt = review["prompt"]
+        elif a.resume:
             closing = ("This is a read-only planning round: change nothing, and reply with "
                        "your plan." if plan else
                        "When done, reply with the complete updated report in the brief's "
@@ -1779,7 +2459,7 @@ def cmd_run(a) -> int:
         inline = prompt
         if len(prompt) > cfg["max_inline_prompt_chars"]:
             pointed = prompt_file
-            if isolate:   # keep the file inside the folder the writer works in
+            if work != root:   # keep the file inside the folder the writer works in
                 pointed = work / ".neon" / "prompt.md"
                 pointed.parent.mkdir(parents=True, exist_ok=True)
                 write_text(pointed, prompt)
@@ -1806,15 +2486,21 @@ def cmd_run(a) -> int:
         if structured:
             schema_file = run_dir / "report-schema.json"
             custom = neon_dir(root) / "report-schema.json"
-            write_text(schema_file, read_text(custom) if custom.exists()
+            write_text(schema_file, json.dumps(REVIEW_SCHEMA, indent=2) if review
+                       else read_text(custom) if custom.exists()
                        else json.dumps(REPORT_SCHEMA, indent=2))
             cmd += ["--json-schema", str(schema_file)]
         for folder in extra_dirs:
             cmd += ["--add-dir", str(folder)]
+        hook, hook_files = None, {}
+        if cfg["command_hook"]:
+            hook, hook_files = write_command_hook(run_dir, deny_rules)
+            cmd += ["--add-dir", str(hook)]
         if a.sandbox or cfg.get("agy_sandbox"):
             cmd.append("--sandbox")
         if a.resume:
             cmd += ["--conversation", a.resume]
+        records = trusted_records(root)
         started = _dt.datetime.now()
         # agy stops itself at --print-timeout; the extra two minutes are a hard
         # backstop for an agy that hangs.
@@ -1842,7 +2528,10 @@ def cmd_run(a) -> int:
             if isinstance(report, dict):
                 write_text(run_dir / "report.json",
                            json.dumps(report, indent=2, ensure_ascii=False))
-                response = render_report(report)
+                response = render_review(report) if review else render_report(report)
+                if review:
+                    result["verdict"] = report.get("verdict")
+                    result["findings"] = report.get("findings")
             else:
                 report = None
                 result["note"] = ("a structured report was requested, but the reply is not "
@@ -1880,28 +2569,54 @@ def cmd_run(a) -> int:
                 result["note"] = ("agy reported a quota-like error, but agy usage shows "
                                   "quota left: treated as ERROR, not as a quota stop")
             else:
-                status = QUOTA_STATUS[writer]
+                status = who.quota_status
         changes = collect_changes(work, run_dir, run_id, guard_scope, cfg, snap)
+        result.update(changes)   # the guards below add to the same dict
+        rewritten = changed_records(records, trusted_records(root), result["conversation_id"])
+        if rewritten:
+            changes["guards"]["records_changed"] = rewritten
+            changes["guards"]["violation"] = True
         forbidden = forbidden_commands(stream.get("commands_run") or [], deny_rules)
         if forbidden:
             changes["guards"]["forbidden_commands"] = forbidden[:50]
             changes["guards"]["violation"] = True
+        if hook:
+            asked_hook = hook_log(hook)
+            blocked = [b for entry in asked_hook for b in entry["blocked"]]
+            if blocked:
+                result["blocked_commands"] = list(dict.fromkeys(blocked))[:50]
+            if stream.get("commands_run") and not asked_hook:
+                result["hook_warning"] = (
+                    "the writer ran commands but agy never asked the command hook: only the "
+                    "guards checked this run; `doctor --probe` tests the hook")
+            if any(fingerprint(Path(f)) != then for f, then in hook_files.items()):
+                changes["guards"]["hook_changed"] = True
+                changes["guards"]["violation"] = True
         if code == EXIT_OK and changes["guards"]["violation"]:
             status, code = "GUARD_VIOLATION", EXIT_GUARD
-        result.update(changes)
         result.update({"status": status, "exit_code": code})
-        if report is not None:
+        if report is not None and not review:
             result["report_check"] = check_report(
                 report, changes["changed_files"], work,
                 stream.get("commands_run") if stream.get("events") else None)
-        if isolate and not plan and code in (EXIT_OK, EXIT_GUARD):
+        if verify and code == EXIT_OK:
+            # Only after a clean run, and only the commands read before it.
+            checked = run_checks(to_verify, work, VERIFY_TIMEOUT, verify_brief)
+            write_text(run_dir / "verify.json", json.dumps(checked, indent=2, ensure_ascii=False))
+            failed = [{k: c[k] for k in ("command", "returncode", "timed_out", "tail")}
+                      for c in checked["commands"] if c["returncode"] != 0]
+            result["verify"] = {"status": checked["status"], "commands": len(checked["commands"])}
+            if failed:
+                result["verify"]["failed"] = failed
+                status, code = "VERIFY_FAILED", EXIT_VERIFY
+                result.update({"status": status, "exit_code": code})
+        if isolate and not plan and code in (EXIT_OK, EXIT_GUARD, EXIT_VERIFY):
             result["next"] = (f"the change is in the worktree only: review changes.diff, then "
                               f"`apply --run {run_id}` copies it into the working tree and "
                               f"`revert --run {run_id}` discards it")
         if code == EXIT_QUOTA:
-            result["next"] = (("try agy's Sonnet (run --writer sonnet)" if writer in GEMINI_WRITERS
-                               else "use the Claude Code Sonnet subagent (fallback-start)")
-                              + "; partial changes stay in the tree")
+            result["next"] = next_writer(who, review) + (
+                "" if review else "; partial changes stay in the tree")
         elif status == "TIMEOUT" and result["conversation_id"]:
             result["next"] = "resume this conversation_id with a 'continue' message, or split the task"
     except Exception as exc:  # noqa: BLE001 - the orchestrator needs a result, not a traceback
@@ -1930,6 +2645,14 @@ def cmd_run(a) -> int:
             write_text(run_dir / "result.json", json.dumps(result, indent=2, ensure_ascii=False))
         with contextlib.suppress(OSError, ValueError):
             finish_active(active)
+        if review and result.get("verdict"):
+            with contextlib.suppress(OSError, PrereqError):
+                reviewed_dir, reviewed = load_result(root, review["of"])
+                reviewed["second_opinion"] = {
+                    "run_id": run_id, "writer": writer, "verdict": result["verdict"],
+                    "findings": len(result.get("findings") or [])}
+                write_text(reviewed_dir / "result.json",
+                           json.dumps(reviewed, indent=2, ensure_ascii=False))
     emit({k: result[k] for k in SUMMARY_KEYS if result.get(k) not in (None, [], {})})
     return result["exit_code"]
 
@@ -2051,6 +2774,9 @@ def cmd_status(a) -> int:
             "worktree": (None if not rec.get("worktree") else "applied" if rec.get("applied")
                          else "discarded" if rec.get("discarded") else "open"),
             "plan": bool(rec.get("plan")),
+            "review_of": rec.get("review_of"),
+            "verify": (rec.get("verify") or {}).get("status"),
+            "second_opinion": (rec.get("second_opinion") or {}).get("verdict"),
         })
     active = []
     for rec in active_records(root):
@@ -2059,6 +2785,52 @@ def cmd_status(a) -> int:
                            "scope": rec.get("scope"), "started": rec.get("started"),
                            "collected": rec["run_id"] in seen})
     emit({"active": active, "runs": runs if a.all else runs[:a.limit]})
+    return EXIT_OK
+
+
+def cmd_stats(a) -> int:
+    """What each writer and effort cost and how often its work was accepted here."""
+    root = project_root(a.project)
+    since = time.time() - a.days * 86400 if a.days else 0
+    groups: dict = {}
+    read_only = 0
+    for _, rec in iter_results(root):
+        if (rec.get("started_ts") or 0) < since:
+            continue
+        if rec.get("plan") or rec.get("review_of"):
+            read_only += 1
+            continue
+        groups.setdefault((str(rec.get("writer")), str(rec.get("effort"))), []).append(rec)
+
+    def numbers(recs, pick):
+        return [v for r in recs if isinstance(v := pick(r), (int, float))]
+
+    def mean(values):
+        return round(sum(values) / len(values), 4) if values else None
+
+    rows = []
+    for (writer, effort), recs in sorted(groups.items()):
+        states = [(r.get("review") or {}).get("state") for r in recs]
+        accepted, rejected = states.count("accepted"), states.count("rejected")
+        seconds = numbers(recs, lambda r: r.get("seconds"))
+        statuses: dict = {}
+        for r in recs:
+            statuses[str(r.get("status"))] = statuses.get(str(r.get("status")), 0) + 1
+        rows.append({
+            "writer": writer, "effort": effort, "runs": len(recs),
+            "fix_rounds": sum(1 for r in recs if r.get("resumed")), "statuses": statuses,
+            "accepted": accepted, "rejected": rejected,
+            "accept_rate": (round(accepted / (accepted + rejected), 2)
+                            if accepted + rejected else None),
+            "median_seconds": round(statistics.median(seconds), 1) if seconds else None,
+            "mean_quota_used": {k: mean(numbers(recs, lambda r, k=k:
+                                                (r.get("quota_used") or {}).get(k)))
+                                for k in ("five_hour", "weekly")},
+            "mean_tokens": mean(numbers(recs, lambda r: (r.get("usage") or {}).get(
+                "total_tokens")))})
+    emit({"writers": rows, "read_only_rounds": read_only,
+          "note": "quota figures of runs that overlapped include each other's use; a handful of "
+                  "runs is an impression, not a comparison"})
     return EXIT_OK
 
 
@@ -2088,11 +2860,22 @@ def cmd_mark(a) -> int:
 
 def runs_of_task(root: Path, brief_path: Path) -> list[tuple[Path, dict]]:
     """Every run of a brief, oldest first: its own runs and the resume rounds."""
-    everything = iter_results(root)
+    everything = [(d, r) for d, r in iter_results(root) if not r.get("review_of")]
     own = [(d, r) for d, r in everything if r.get("task") == str(brief_path)]
     conversations = {r.get("conversation_id") for _, r in own} - {None}
     return [(d, r) for d, r in everything
             if r.get("task") == str(brief_path) or r.get("conversation_id") in conversations]
+
+
+def task_diff(root: Path, runs: list[tuple[Path, dict]]) -> tuple[bytes, list[str], list[str]]:
+    """(diff, changed files, errors) across all rounds of one task."""
+    first_dir = runs[0][0]
+    snap = json.loads(read_text(first_dir / "snapshot.json"))
+    paths = sorted({p for _, rec in runs for p in rec.get("changed_files") or []
+                    if inside(root, p) is not None})
+    where = live_worktree(root, runs[-1][1]) or root   # an unapplied isolated task lives there
+    diff, errors = build_diff(where, snap, first_dir / "pre_untracked", paths)
+    return diff, paths, errors
 
 
 def cmd_diff(a) -> int:
@@ -2101,12 +2884,7 @@ def cmd_diff(a) -> int:
     runs = runs_of_task(root, brief_path)
     if not runs:
         raise PrereqError(f"no recorded run for {brief_path}")
-    first_dir = runs[0][0]
-    snap = json.loads(read_text(first_dir / "snapshot.json"))
-    paths = sorted({p for _, rec in runs for p in rec.get("changed_files") or []
-                    if inside(root, p) is not None})
-    where = live_worktree(root, runs[-1][1]) or root   # an unapplied isolated task lives there
-    diff, errors = build_diff(where, snap, first_dir / "pre_untracked", paths)
+    diff, paths, errors = task_diff(root, runs)
     out_file = runs[-1][0] / "task.diff"
     out_file.write_bytes(diff)
     out = {"task": str(brief_path), "runs": [d.name for d, _ in runs],
@@ -2117,6 +2895,33 @@ def cmd_diff(a) -> int:
     return EXIT_OK
 
 
+def source_run(root: Path, rec: dict) -> dict:
+    """The round that started the task: a fix round has no brief of its own."""
+    return rec if rec.get("task") else next(
+        (r for r in runs_of_conversation(root, rec.get("conversation_id")) if r.get("task")), {})
+
+
+VERIFY_TIMEOUT = 1800   # seconds per Acceptance command
+
+
+def run_checks(commands: list[str], where: Path, timeout: float, brief_path: Path) -> dict:
+    """Run Acceptance commands one after the other and say how each ended."""
+    checks = []
+    for command in commands:
+        t0 = time.time()
+        rc, out, err, timed_out = run_shell(command, where, timeout)
+        checks.append({"command": command, "returncode": rc, "timed_out": timed_out,
+                       "seconds": round(time.time() - t0, 1),
+                       "tail": (out + ("\n" + err if err.strip() else ""))[-2000:]})
+    if not checks:   # nothing ran, so nothing was verified
+        return {"status": "NO_COMMANDS", "task": str(brief_path), "commands": [],
+                "note": "the brief's Acceptance section has no bullet that starts with a "
+                        "command in backticks; run its checks by hand"}
+    passed = all(c["returncode"] == 0 for c in checks)
+    return {"status": "VERIFIED" if passed else "VERIFY_FAILED", "task": str(brief_path),
+            "commands": checks}
+
+
 def cmd_verify(a) -> int:
     root = project_root(a.project)
     run_dir, where = None, root
@@ -2125,10 +2930,7 @@ def cmd_verify(a) -> int:
         where = live_worktree(root, rec) or root   # an unapplied isolated run is checked in place
     recorded = None
     if run_dir is not None:
-        # A fix round has no brief of its own: use the round that started the task.
-        source = rec if rec.get("task") else next(
-            (r for r in runs_of_conversation(root, rec.get("conversation_id"))
-             if r.get("task")), {})
+        source = source_run(root, rec)
         recorded = source.get("acceptance")
     if a.task:
         brief_path = Path(a.task).resolve()
@@ -2156,25 +2958,11 @@ def cmd_verify(a) -> int:
                       "was dispatched; read both lists, then pass --use-current-brief if "
                       "the change is yours"})
         return EXIT_ERR
-    checks = []
-    for command in commands:
-        t0 = time.time()
-        rc, out, err, timed_out = run_shell(command, where, a.timeout)
-        checks.append({"command": command, "returncode": rc, "timed_out": timed_out,
-                       "seconds": round(time.time() - t0, 1),
-                       "tail": (out + ("\n" + err if err.strip() else ""))[-2000:]})
-    if not checks:
-        status = "NO_COMMANDS"   # nothing ran, so nothing was verified
-    else:
-        status = "VERIFIED" if all(c["returncode"] == 0 for c in checks) else "VERIFY_FAILED"
-    out = {"status": status, "task": str(brief_path), "commands": checks}
-    if status == "NO_COMMANDS":
-        out["note"] = ("the brief's Acceptance section has no bullet that starts with a "
-                       "command in backticks; run its checks by hand")
+    out = run_checks(commands, where, a.timeout, brief_path)
     if run_dir is not None:
         write_text(run_dir / "verify.json", json.dumps(out, indent=2, ensure_ascii=False))
     emit(out)
-    return EXIT_OK if status == "VERIFIED" else EXIT_ERR
+    return EXIT_OK if out["status"] == "VERIFIED" else EXIT_ERR
 
 
 def original_bytes(root: Path, snap: dict, run_dir: Path, path: str) -> bytes | None:
@@ -2396,15 +3184,26 @@ def main(argv: list[str] | None = None) -> int:
 
     command("init", cmd_init)
 
+    dr = command("doctor", cmd_doctor)
+    dr.add_argument("--probe", action="store_true",
+                    help="dispatch one tiny task to see whether the command hook stops a git "
+                         "write (spends a little quota)")
+
+    h = command("hook", cmd_hook)   # called by agy, not by people
+    h.add_argument("--rules", required=True)
+    h.add_argument("--sha256", required=True, help="digest of the rules file as written")
+
     q = command("quota", cmd_quota)
-    q.add_argument("--writer", choices=sorted(WRITER_ALIASES), default="neon",
-                   help="neon or carbon (one Gemini quota) or sonnet (agy's Claude quota)")
+    q.add_argument("--writer", default="neon",
+                   help="neon or carbon (one Gemini quota), sonnet or opus (agy's Claude "
+                        "quota), or a writer from the config")
     q.add_argument("--lit", action="store_true", help="apply the literature-run threshold")
 
     c = command("config", cmd_config)
     c.add_argument("--scope", choices=("user", "project", "session"), default="user",
                    help="user: this machine (config.local.json); project: .neon/config.json; "
                         "session: .neon/session.json, expires after session_override_hours")
+    c.add_argument("--writer", help="the default writer of `run` (auto is allowed)")
     c.add_argument("--neon-effort", choices=NEON_EFFORTS)
     c.add_argument("--carbon-effort", choices=CARBON_EFFORTS)
     c.add_argument("--sonnet-effort", choices=SONNET_EFFORTS)
@@ -2418,9 +3217,10 @@ def main(argv: list[str] | None = None) -> int:
 
     r = command("run", cmd_run)
     r.add_argument("--task", help="brief file (.neon/tasks/<name>.md)")
-    r.add_argument("--writer", choices=sorted(WRITER_ALIASES),
+    r.add_argument("--writer",
                    help="neon (default); carbon: Gemini 4 Carbon, in the same quota as Neon; "
-                        "sonnet: agy's Sonnet, the first fallback")
+                        "sonnet: agy's Sonnet, the first fallback; auto: neon, or sonnet when "
+                        "Neon is out of quota; or a writer from the config")
     r.add_argument("--effort", choices=NEON_EFFORTS,
                    help="override the default effort (Carbon and agy's Sonnet stop at high)")
     r.add_argument("--resume", metavar="CONVERSATION_ID", help="continue an agy conversation")
@@ -2440,9 +3240,27 @@ def main(argv: list[str] | None = None) -> int:
                    help="run in its own git worktree; `apply` copies the change over")
     r.add_argument("--structured-report", action="store_true",
                    help="ask for a JSON report and check it against the diff")
+    r.add_argument("--verify", action="store_true",
+                   help="run the Acceptance commands as soon as the run ends clean; "
+                        "a failing one ends in exit 80")
     r.add_argument("--timeout", type=int, help="seconds (default from config)")
     r.add_argument("--skip-quota", action="store_true")
-    r.add_argument("--force", action="store_true", help="ignore max_concurrent_neon")
+    r.add_argument("--force", action="store_true",
+                   help="ignore max_concurrent_neon and a Scope another run holds")
+
+    ck = command("check", cmd_check)
+    ck.add_argument("--task", required=True, nargs="+", help="one or more brief files")
+
+    re_ = command("review", cmd_review)
+    re_.add_argument("--run", required=True, help="any round of the task to review")
+    re_.add_argument("--writer", help="the model that reviews (default: review_writer, opus)")
+    re_.add_argument("--effort", choices=NEON_EFFORTS)
+    re_.add_argument("--timeout", type=int, help="seconds (default from config)")
+    re_.add_argument("--skip-quota", action="store_true")
+    re_.add_argument("--force", action="store_true", help="ignore max_concurrent_neon")
+
+    sts = command("stats", cmd_stats)
+    sts.add_argument("--days", type=float, help="only runs of the last N days")
 
     st = command("status", cmd_status)
     st.add_argument("--limit", type=int, default=20)
@@ -2459,7 +3277,7 @@ def main(argv: list[str] | None = None) -> int:
     v = command("verify", cmd_verify)
     v.add_argument("--task", help="brief file whose Acceptance commands to run")
     v.add_argument("--run", help="run to attach the output to (and to find the brief)")
-    v.add_argument("--timeout", type=int, default=1800, help="seconds per command")
+    v.add_argument("--timeout", type=int, default=VERIFY_TIMEOUT, help="seconds per command")
     v.add_argument("--use-current-brief", action="store_true",
                    help="run the brief's commands although they changed since dispatch")
 
